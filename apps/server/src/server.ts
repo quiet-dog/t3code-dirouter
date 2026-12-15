@@ -122,6 +122,7 @@ import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
 import * as McpClientOAuth from "./mcp/McpClientOAuth.ts";
+import * as DirouterAccount from "./dirouter/DirouterAccount.ts";
 import * as McpGateway from "./mcp/McpGateway.ts";
 import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
 import * as McpServerIcons from "./mcp/McpServerIcons.ts";
@@ -1004,6 +1005,7 @@ const layerMakeRoutes = Layer.mergeAll(
     Ws.layer,
     speechStreamRouteLayer,
     SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
+    DirouterAccount.callbackRouteLayer,
   ),
   McpGatewayHttp.layer.pipe(
     Layer.provide(
@@ -1442,6 +1444,7 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(layerRuntimeServices),
       // Serve and session recovery can shut down together while the HTTP listener still owns its port.
       Layer.merge(layerTailscaleServe),
+      Layer.provideMerge(DirouterAccount.layer.pipe(Layer.provide(layerServerSettings))),
       // One gateway for the sessions that route through it and the /mcp/up route that serves them.
       Layer.provideMerge(
         McpGateway.layer.pipe(

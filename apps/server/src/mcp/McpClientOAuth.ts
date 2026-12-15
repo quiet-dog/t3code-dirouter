@@ -243,9 +243,13 @@ function discoveryFrom(
 export class McpClientOAuth extends Context.Service<
   McpClientOAuth,
   {
-    /** The page to approve on. Its redirect is a loopback address the user pastes back. */
+    /**
+     * The page to approve on. Its redirect is a loopback address the user pastes back, unless
+     * the caller serves `redirectUri` itself and hands `complete` the address it was sent.
+     */
     readonly start: (
       server: ResolvedMcpServer,
+      redirectUri?: string,
     ) => Effect.Effect<{ readonly authorizationUrl: string }, McpClientOAuthError>;
     readonly complete: (
       server: ResolvedMcpServer,
@@ -497,7 +501,10 @@ const make = Effect.gen(function* () {
     return { clientId, issuedClientSecret: stringOf(response.body?.client_secret) };
   });
 
-  const start = Effect.fn("McpClientOAuth.start")(function* (server: ResolvedMcpServer) {
+  const start = Effect.fn("McpClientOAuth.start")(function* (
+    server: ResolvedMcpServer,
+    servedRedirectUri?: string,
+  ) {
     const key = yield* keyOf(server);
     const signOutsAtStart = signOuts.get(key) ?? 0;
     const url = urlOf(server);
@@ -513,7 +520,7 @@ const make = Effect.gen(function* () {
     }
     // Nothing listens here: the user pastes back the address the browser was sent to.
     const port = yield* random.intBetween(20_000, 60_000);
-    const redirectUri = `http://127.0.0.1:${port}/callback`;
+    const redirectUri = servedRedirectUri ?? `http://127.0.0.1:${port}/callback`;
     const registered =
       server.transport.type === "http" ? server.transport.oauth?.clientId : undefined;
     let client: { readonly clientId: string; readonly issuedClientSecret: string | undefined };

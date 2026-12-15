@@ -217,6 +217,15 @@ import {
   ProviderUploadFeedbackInput,
   ProviderUploadFeedbackResult,
 } from "./provider.ts";
+import {
+  DirouterAccount,
+  DirouterAccountError,
+  DirouterConnectProviderInput,
+  DirouterDisconnectProviderInput,
+  DirouterSignInCompleteInput,
+  DirouterSignInStartInput,
+  DirouterSignInStartResult,
+} from "./dirouter.ts";
 import { ProviderInstanceId, ProviderInstanceMutation } from "./providerInstance.ts";
 import {
   IssueCandidates,
@@ -561,6 +570,12 @@ export const WS_METHODS = {
   mcpGatewaySignInStart: "mcpGateway.signIn.start",
   mcpGatewaySignInComplete: "mcpGateway.signIn.complete",
   mcpGatewaySignOut: "mcpGateway.signOut",
+  dirouterAccount: "dirouter.account",
+  dirouterSignInStart: "dirouter.signIn.start",
+  dirouterSignInComplete: "dirouter.signIn.complete",
+  dirouterSignOut: "dirouter.signOut",
+  dirouterConnectProvider: "dirouter.providers.connect",
+  dirouterDisconnectProvider: "dirouter.providers.disconnect",
   providerMcpSignInComplete: "provider.mcpSignIn.complete",
   providerAuthStart: "provider.auth.start",
   providerConsumeResetCredit: "provider.consumeResetCredit",
@@ -2017,6 +2032,42 @@ const WsMcpGatewaySignOutRpc = Rpc.make(WS_METHODS.mcpGatewaySignOut, {
   error: Schema.Union([ProviderMcpSignInError, EnvironmentAuthorizationError]),
 });
 
+const WsDirouterAccountRpc = Rpc.make(WS_METHODS.dirouterAccount, {
+  payload: Schema.Struct({}),
+  success: DirouterAccount,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsDirouterSignInStartRpc = Rpc.make(WS_METHODS.dirouterSignInStart, {
+  payload: DirouterSignInStartInput,
+  success: DirouterSignInStartResult,
+  error: Schema.Union([DirouterAccountError, EnvironmentAuthorizationError]),
+});
+
+const WsDirouterSignInCompleteRpc = Rpc.make(WS_METHODS.dirouterSignInComplete, {
+  payload: DirouterSignInCompleteInput,
+  success: Schema.Void,
+  error: Schema.Union([DirouterAccountError, EnvironmentAuthorizationError]),
+});
+
+const WsDirouterSignOutRpc = Rpc.make(WS_METHODS.dirouterSignOut, {
+  payload: Schema.Struct({}),
+  success: Schema.Void,
+  error: Schema.Union([DirouterAccountError, EnvironmentAuthorizationError]),
+});
+
+const WsDirouterConnectProviderRpc = Rpc.make(WS_METHODS.dirouterConnectProvider, {
+  payload: DirouterConnectProviderInput,
+  success: Schema.Void,
+  error: Schema.Union([DirouterAccountError, EnvironmentAuthorizationError]),
+});
+
+const WsDirouterDisconnectProviderRpc = Rpc.make(WS_METHODS.dirouterDisconnectProvider, {
+  payload: DirouterDisconnectProviderInput,
+  success: Schema.Void,
+  error: Schema.Union([DirouterAccountError, EnvironmentAuthorizationError]),
+});
+
 const WsSubscribeVcsBranchRpc = Rpc.make(WS_METHODS.subscribeVcsBranch, {
   payload: VcsStatusInput,
   success: VcsBranchStatus,
@@ -2904,6 +2955,12 @@ export const WsRpcGroup = RpcGroup.make(
   WsMcpGatewaySignInStartRpc,
   WsMcpGatewaySignInCompleteRpc,
   WsMcpGatewaySignOutRpc,
+  WsDirouterAccountRpc,
+  WsDirouterSignInStartRpc,
+  WsDirouterSignInCompleteRpc,
+  WsDirouterSignOutRpc,
+  WsDirouterConnectProviderRpc,
+  WsDirouterDisconnectProviderRpc,
   WsSubscribeVcsStatusRpc,
   WsSubscribeVcsBranchRpc,
   WsVcsRefreshBranchRpc,

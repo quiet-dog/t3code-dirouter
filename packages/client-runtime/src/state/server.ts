@@ -2050,6 +2050,32 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.mcpGatewaySignOut,
       onSuccess: ({ environmentId }, registry) => bumpMcpGateway(registry, environmentId),
     }),
+    /** The environment's dirouter account: whether it's signed in, its profile and balance. */
+    dirouterAccount: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:dirouter-account",
+      tag: WS_METHODS.dirouterAccount,
+    }),
+    dirouterSignInStart: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:dirouter-sign-in-start",
+      tag: WS_METHODS.dirouterSignInStart,
+    }),
+    dirouterSignInComplete: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:dirouter-sign-in-complete",
+      tag: WS_METHODS.dirouterSignInComplete,
+    }),
+    dirouterSignOut: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:dirouter-sign-out",
+      tag: WS_METHODS.dirouterSignOut,
+    }),
+    /** Creates an API key on dirouter and adds the agent's dirouter provider instance. */
+    dirouterConnectProvider: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:dirouter-connect-provider",
+      tag: WS_METHODS.dirouterConnectProvider,
+    }),
+    dirouterDisconnectProvider: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:dirouter-disconnect-provider",
+      tag: WS_METHODS.dirouterDisconnectProvider,
+    }),
     providerAuthState: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:provider:auth-state",
       tag: WS_METHODS.providerAuthSubscribe,

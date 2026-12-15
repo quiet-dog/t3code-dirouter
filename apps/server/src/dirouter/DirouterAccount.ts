@@ -1,0 +1,414 @@
+import {
+  DIROUTER_CALLBACK_PATH,
+  DIROUTER_PROVIDER_INSTANCES,
+  DirouterAccountError,
+  ProviderDriverKind,
+  type DirouterAccount as Account,
+  type DirouterConnectProviderInput,
+  type DirouterGroup,
+  type DirouterProvider,
+  type DirouterSignInStartInput,
+  type ProviderInstanceConfig,
+  type ResolvedMcpServer,
+} from "@t3tools/contracts";
+import * as Config from "effect/Config";
+import * as Context from "effect/Context";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Effect from "effect/Effect";
+import * as Base64Url from "effect/encoding/Base64Url";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpClientRequest,
+  HttpClientResponse,
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
+
+import * as McpClientOAuth from "../mcp/McpClientOAuth.ts";
+import { quoteCliArg } from "../provider/Drivers/CodexHomeLayout.ts";
+import * as ServerSettings from "../serverSettings.ts";
+
+const DEFAULT_SITE_URL = "https://dirouterai.com";
+const siteUrlConfig = Config.String("T3CODE_DIROUTER_URL").pipe(
+  Config.withDefault(DEFAULT_SITE_URL),
+);
+
+// A refusal comes back as a JSON-RPC error or as a result marked `isError`.
+const ToolResult = Schema.Struct({
+  result: Schema.optional(
+    Schema.Struct({
+      isError: Schema.optional(Schema.Boolean),
+      content: Schema.Array(Schema.Struct({ text: Schema.optional(Schema.String) })),
+    }),
+  ),
+});
+// The site's tools answer with one text block: its management API's status and JSON body.
+const managementResult = <A extends Schema.Top>(data: A) =>
+  Schema.decodeUnknownEffect(
+    Schema.fromJsonString(Schema.Struct({ result: Schema.Struct({ data }) })),
+  );
+const decodeProfile = managementResult(
+  Schema.Struct({
+    email: Schema.String,
+    username: Schema.String,
+    balance: Schema.Number,
+    concurrency: Schema.Number,
+  }),
+);
+const decodeGroups = managementResult(
+  Schema.Array(
+    Schema.Struct({
+      id: Schema.Number,
+      name: Schema.String,
+      platform: Schema.String,
+      rate_multiplier: Schema.Number,
+      status: Schema.String,
+    }),
+  ),
+);
+const decodeCreatedKey = managementResult(Schema.Struct({ key: Schema.String }));
+
+/** `signedOut`: no usable sign-in; `refused`: the site answered no; `unavailable`: no answer. */
+class ToolFailure extends Schema.TaggedError<ToolFailure>()("DirouterToolFailure", {
+  reason: Schema.Literals(["signedOut", "refused", "unavailable"]),
+}) {}
+
+// A composite group picks the upstream from the requested model, so it serves every agent.
+const PLATFORM_PROVIDERS: Record<string, ReadonlyArray<DirouterProvider>> = {
+  anthropic: ["claude"],
+  openai: ["codex"],
+  composite: ["claude", "codex"],
+};
+// Codex reads the key from this variable, so it never sits in its launch arguments.
+const CODEX_KEY_VARIABLE = "DIROUTER_API_KEY";
+
+/** The site redirects only to https, or to this machine over http. */
+function isServedCallback(value: string) {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  return (
+    url.pathname === DIROUTER_CALLBACK_PATH &&
+    !url.username &&
+    !url.password &&
+    !url.search &&
+    !url.hash &&
+    (url.protocol === "https:" ||
+      (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
+  );
+}
+
+/** How each agent reaches dirouter, as the site's own setup instructions configure it. */
+function providerInstance(
+  provider: DirouterProvider,
+  siteUrl: string,
+  key: string,
+): ProviderInstanceConfig {
+  if (provider === "claude") {
+    return {
+      driver: ProviderDriverKind.make("claudeAgent"),
+      displayName: "Claude (dirouter)",
+      environment: [
+        { name: "ANTHROPIC_BASE_URL", value: siteUrl, sensitive: false },
+        { name: "ANTHROPIC_AUTH_TOKEN", value: key, sensitive: true },
+        { name: "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", value: "1", sensitive: false },
+      ],
+    };
+  }
+  const setting = (name: string, value: string | boolean) =>
+    `-c ${quoteCliArg(`${name}=${JSON.stringify(value)}`)}`;
+  return {
+    driver: ProviderDriverKind.make("codex"),
+    displayName: "Codex (dirouter)",
+    environment: [{ name: CODEX_KEY_VARIABLE, value: key, sensitive: true }],
+    config: {
+      launchArgs: [
+        setting("model_provider", "dirouter"),
+        setting("model_providers.dirouter.name", "dirouter"),
+        // Codex appends /responses itself and adds no /v1.
+        setting("model_providers.dirouter.base_url", `${siteUrl}/v1`),
+        setting("model_providers.dirouter.wire_api", "responses"),
+        setting("model_providers.dirouter.env_key", CODEX_KEY_VARIABLE),
+        setting("model_providers.dirouter.requires_openai_auth", false),
+        setting("model_providers.dirouter.supports_websockets", false),
+      ].join(" "),
+    },
+  };
+}
+
+/**
+ * This environment's dirouter account. The site is its own OAuth server and offers the account
+ * as MCP tools, so the sign-in is kept and refreshed by the MCP OAuth client.
+ */
+export class DirouterAccount extends Context.Service<
+  DirouterAccount,
+  {
+    readonly account: Effect.Effect<Account>;
+    readonly startSignIn: (
+      input: DirouterSignInStartInput,
+    ) => Effect.Effect<{ readonly authorizationUrl: string }, DirouterAccountError>;
+    /** Finishes with the whole address the browser was sent to, pasted back by the user. */
+    readonly completeSignIn: (callbackUrl: string) => Effect.Effect<void, DirouterAccountError>;
+    /** Finishes with the query the site sent to the callback this environment serves. */
+    readonly completeRedirect: (search: string) => Effect.Effect<void, DirouterAccountError>;
+    readonly signOut: Effect.Effect<void, DirouterAccountError>;
+    /** Creates an API key in the group and adds, or replaces, the agent's dirouter instance. */
+    readonly connectProvider: (
+      input: DirouterConnectProviderInput,
+    ) => Effect.Effect<void, DirouterAccountError>;
+    /** Removes the agent's dirouter instance. Its API key stays on the site. */
+    readonly disconnectProvider: (
+      provider: DirouterProvider,
+    ) => Effect.Effect<void, DirouterAccountError>;
+  }
+>()("t3/dirouter/DirouterAccount") {}
+
+const make = Effect.gen(function* () {
+  const oauth = yield* McpClientOAuth.McpClientOAuth;
+  const http = yield* HttpClient.HttpClient;
+  const random = yield* SecureRandom.SecureRandom;
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const siteUrl = new URL(yield* siteUrlConfig).origin;
+  const mcpUrl = `${siteUrl}/api/v1/mcp`;
+  const server: ResolvedMcpServer = {
+    name: "dirouter",
+    transport: { type: "http", url: mcpUrl, headers: [] },
+  };
+  /** The callback the newest sign-in returns to, when this environment serves it. */
+  let servedCallback: string | undefined;
+
+  const fail = (error: McpClientOAuth.McpClientOAuthError) =>
+    new DirouterAccountError({ detail: error.detail });
+  const unavailable = () => new ToolFailure({ reason: "unavailable" });
+
+  const send = (token: string, name: string, args: Record<string, unknown>) =>
+    http
+      .execute(
+        HttpClientRequest.post(mcpUrl).pipe(
+          HttpClientRequest.bearerToken(token),
+          HttpClientRequest.setHeaders({
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18",
+          }),
+          HttpClientRequest.bodyJsonUnsafe({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        ),
+      )
+      .pipe(
+        // Never followed, so the token can't leave the site.
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+        Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+        Effect.timeout("15 seconds"),
+        Effect.mapError(unavailable),
+      );
+
+  /** One of the site's account tools, called with this environment's sign-in. */
+  const callTool = Effect.fn("DirouterAccount.callTool")(function* <A>(
+    name: string,
+    args: Record<string, unknown>,
+    decode: (
+      text: string,
+    ) => Effect.Effect<{ readonly result: { readonly data: A } }, Schema.SchemaError>,
+  ) {
+    const token = yield* oauth.accessToken(server);
+    if (token === undefined) return yield* new ToolFailure({ reason: "signedOut" });
+    let response = yield* send(token, name, args);
+    if (response.status === 401) {
+      const refreshed = yield* oauth.accessToken(server, token);
+      if (refreshed === undefined) return yield* new ToolFailure({ reason: "signedOut" });
+      response = yield* send(refreshed, name, args);
+    }
+    const { result } = yield* HttpClientResponse.schemaBodyJson(ToolResult)(response).pipe(
+      Effect.mapError(unavailable),
+    );
+    const text = result?.content[0]?.text;
+    if (result === undefined || result.isError === true || text === undefined) {
+      return yield* new ToolFailure({ reason: "refused" });
+    }
+    return (yield* decode(text).pipe(Effect.mapError(unavailable))).result.data;
+  });
+
+  const readGroups = callTool("user_list_groups", {}, decodeGroups).pipe(
+    Effect.map((groups) =>
+      groups.flatMap((group): ReadonlyArray<DirouterGroup> =>
+        group.status !== "active"
+          ? []
+          : (PLATFORM_PROVIDERS[group.platform] ?? []).map((provider) => ({
+              id: group.id,
+              name: group.name,
+              provider,
+              rateMultiplier: group.rate_multiplier,
+            })),
+      ),
+    ),
+  );
+
+  const account = Effect.gen(function* () {
+    const [profile, groups] = yield* Effect.all(
+      [
+        callTool("user_get_profile", {}, decodeProfile).pipe(Effect.result),
+        readGroups.pipe(Effect.orElseSucceed(() => [])),
+      ],
+      { concurrency: 2 },
+    );
+    if (profile._tag === "Success") {
+      return { siteUrl, status: "signedIn", profile: profile.success, groups } as const;
+    }
+    // A grant that couldn't be refreshed right now is still a sign-in.
+    const signedOut = profile.failure.reason === "signedOut" && !(yield* oauth.holdsToken(server));
+    return {
+      siteUrl,
+      status: signedOut ? "signedOut" : "unavailable",
+      profile: null,
+      groups: [],
+    } as const;
+  }).pipe(Effect.withSpan("DirouterAccount.account"));
+
+  const startSignIn = Effect.fn("DirouterAccount.startSignIn")(function* (
+    input: DirouterSignInStartInput,
+  ) {
+    if (input.callbackUrl !== null && !isServedCallback(input.callbackUrl)) {
+      return yield* new DirouterAccountError({ detail: "That isn't this environment's address." });
+    }
+    const started = yield* oauth
+      .start(server, input.callbackUrl ?? undefined)
+      .pipe(Effect.mapError(fail));
+    servedCallback = input.callbackUrl ?? undefined;
+    return started;
+  });
+
+  const completeSignIn = Effect.fn("DirouterAccount.completeSignIn")(function* (
+    callbackUrl: string,
+  ) {
+    yield* oauth.complete(server, callbackUrl).pipe(Effect.mapError(fail));
+  });
+
+  const completeRedirect = Effect.fn("DirouterAccount.completeRedirect")(function* (
+    search: string,
+  ) {
+    if (servedCallback === undefined) {
+      return yield* new DirouterAccountError({ detail: "Start the sign-in to dirouter again." });
+    }
+    yield* completeSignIn(`${servedCallback}${search}`);
+  });
+
+  const signOut = oauth
+    .signOut(server)
+    .pipe(Effect.mapError(fail), Effect.withSpan("DirouterAccount.signOut"));
+
+  const saveFailed = () =>
+    new DirouterAccountError({ detail: "Couldn't save the dirouter provider. Try again." });
+
+  const connectProvider = Effect.fn("DirouterAccount.connectProvider")(function* (
+    input: DirouterConnectProviderInput,
+  ) {
+    const toError = (failure: ToolFailure, refused: string) =>
+      new DirouterAccountError({
+        detail:
+          failure.reason === "signedOut"
+            ? "Sign in to dirouter first."
+            : failure.reason === "refused"
+              ? refused
+              : "Couldn't reach dirouter. Try again.",
+      });
+    const groups = yield* readGroups.pipe(
+      Effect.mapError((failure) => toError(failure, "dirouter didn't list your groups.")),
+    );
+    // The key must bill to a group of the agent's own platform, or its requests are refused.
+    if (!groups.some((group) => group.id === input.groupId && group.provider === input.provider)) {
+      return yield* new DirouterAccountError({ detail: "That group isn't available any more." });
+    }
+    const idempotencyKey = Base64Url.encode(yield* random.randomBytes(16));
+    const created = yield* callTool(
+      "user_create_api_key",
+      { idempotency_key: idempotencyKey, body: { name: "T3 Code", group_id: input.groupId } },
+      decodeCreatedKey,
+    ).pipe(
+      Effect.mapError((failure) =>
+        toError(
+          failure,
+          "dirouter didn't create an API key. If you allowed read-only access, sign out, sign in again and allow changes.",
+        ),
+      ),
+    );
+    yield* settings
+      .updateProviderInstance({
+        operation: "upsert",
+        instanceId: DIROUTER_PROVIDER_INSTANCES[input.provider],
+        instance: providerInstance(input.provider, siteUrl, created.key),
+      })
+      .pipe(Effect.mapError(saveFailed));
+  });
+
+  const disconnectProvider = Effect.fn("DirouterAccount.disconnectProvider")(function* (
+    provider: DirouterProvider,
+  ) {
+    yield* settings
+      .updateProviderInstance({
+        operation: "remove",
+        instanceId: DIROUTER_PROVIDER_INSTANCES[provider],
+      })
+      .pipe(Effect.mapError(saveFailed));
+  });
+
+  return DirouterAccount.of({
+    account,
+    startSignIn,
+    completeSignIn,
+    completeRedirect,
+    signOut,
+    connectProvider,
+    disconnectProvider,
+  });
+});
+
+export const layer = Layer.effect(DirouterAccount, make);
+
+const PAGE_HEADERS = {
+  "cache-control": "no-store",
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+  "content-security-policy":
+    "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+};
+
+const escapeHtml = (text: string) =>
+  text.replace(/[&<>"']/g, (character) => `&#${character.charCodeAt(0)};`);
+
+const page = (title: string, detail: string) =>
+  `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>T3 Code</title><style>body{font-family:system-ui;display:grid;place-items:center;min-height:90vh;margin:0}main{max-width:360px;padding:32px}h1{font-size:24px}p{line-height:1.6;opacity:.7}</style></head><body><main><h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p></main></body></html>`;
+
+// The site's redirect carries no credential; the one-time state of a started sign-in is the proof.
+export const callbackRouteLayer = Layer.unwrap(
+  Effect.gen(function* () {
+    const dirouter = yield* DirouterAccount;
+    return HttpRouter.add(
+      "GET",
+      DIROUTER_CALLBACK_PATH,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const { search } = new URL(request.url, "http://localhost");
+        const outcome = yield* dirouter.completeRedirect(search).pipe(Effect.result);
+        const signedIn = outcome._tag === "Success";
+        return HttpServerResponse.text(
+          page(
+            signedIn ? "Signed in to dirouter" : "dirouter sign-in didn’t finish",
+            signedIn ? "Return to T3 Code. You can close this tab." : outcome.failure.message,
+          ),
+          {
+            status: signedIn ? 200 : 400,
+            contentType: "text/html; charset=utf-8",
+            headers: PAGE_HEADERS,
+          },
+        );
+      }),
+    );
+  }),
+);

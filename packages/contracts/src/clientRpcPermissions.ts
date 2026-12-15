@@ -25,6 +25,11 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.mcpGatewaySignInStart]: AuthProvidersManageScope,
   [WS_METHODS.mcpGatewaySignInComplete]: AuthProvidersManageScope,
   [WS_METHODS.mcpGatewaySignOut]: AuthProvidersManageScope,
+  [WS_METHODS.dirouterSignInStart]: AuthProvidersManageScope,
+  [WS_METHODS.dirouterSignInComplete]: AuthProvidersManageScope,
+  [WS_METHODS.dirouterSignOut]: AuthProvidersManageScope,
+  [WS_METHODS.dirouterConnectProvider]: AuthProvidersManageScope,
+  [WS_METHODS.dirouterDisconnectProvider]: AuthProvidersManageScope,
   [WS_METHODS.providerMcpSignInComplete]: AuthProvidersManageScope,
   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
   // Stopping a server signals its processes, as closing a terminal does.

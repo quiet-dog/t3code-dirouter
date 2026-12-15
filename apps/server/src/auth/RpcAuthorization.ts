@@ -80,6 +80,13 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.mcpGatewaySignInStart]: AuthProvidersManageScope,
   [WS_METHODS.mcpGatewaySignInComplete]: AuthProvidersManageScope,
   [WS_METHODS.mcpGatewaySignOut]: AuthProvidersManageScope,
+  // The account names its owner and balance; only someone who manages providers sees it.
+  [WS_METHODS.dirouterAccount]: AuthProvidersManageScope,
+  [WS_METHODS.dirouterSignInStart]: AuthProvidersManageScope,
+  [WS_METHODS.dirouterSignInComplete]: AuthProvidersManageScope,
+  [WS_METHODS.dirouterSignOut]: AuthProvidersManageScope,
+  [WS_METHODS.dirouterConnectProvider]: AuthProvidersManageScope,
+  [WS_METHODS.dirouterDisconnectProvider]: AuthProvidersManageScope,
   [WS_METHODS.mcpGatewayServers]: AuthOrchestrationReadScope,
   [WS_METHODS.mcpServerIcons]: AuthOrchestrationReadScope,
   [WS_METHODS.providerMcpSignInComplete]: AuthProvidersManageScope,
