@@ -12918,7 +12918,7 @@
   "07c4995c19aa9997": "dirouter account",
   "b27b2b077db406f0": "Couldn't start signing in to dirouter",
   "28091520519df66e": "Couldn't sign out of dirouter",
-  "fa61ca49849930f3": "Connecting an agent creates an API key on dirouter and adds it to your providers. Its requests spend your dirouter balance.",
+  "7e805ab0a76e01b0": "Connecting an agent creates an API key on dirouter and adds it to your providers with the models your account offers. Its requests spend your dirouter balance.",
   "a5055be3921ee7a7": ["Couldn't connect ", ["name"], " to dirouter"],
   "e937a9aadfd537ef": ["Couldn't disconnect ", ["name"], " from dirouter"],
   "02ca934301aa2328": ["Disconnect ", ["name"], " from dirouter"],
@@ -12932,12 +12932,12 @@
   "ec88caba0c89f84d": "Couldn't check your dirouter account",
   "d817e1150bd781f2": "Not signed in",
   "205ac1c99316a62d": "Finish signing in on dirouter, then come back here.",
-  "97396c9b108bc988": "Sign in to see your balance and use dirouter with your agents.",
+  "22b171cd97630078": "Sign in to connect your agents. Each gets an API key and the models your dirouter account offers.",
   "32111e0efc4c768e": "Sign in again",
   "77d767f915f7881b": "Couldn't reach dirouter",
   "f63c8b7b71abfaae": "You're still signed in. Your profile and balance show once it answers.",
   "1c082f8c87e3d4c3": "Balance",
   "59c2b76159d85ab7": "Open dirouter",
-  "6c5c6142d5bfdc96": "sign in login log out profile balance credit top up relay api key",
-  "d356add77d113720": "Koppla från"
+  "d356add77d113720": "Koppla från",
+  "6c5c6142d5bfdc96": "sign in login log out profile balance credit top up relay api key"
 }

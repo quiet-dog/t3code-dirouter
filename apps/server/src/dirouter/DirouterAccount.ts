@@ -1,4 +1,5 @@
 import type { ResolvedMcpServer } from "@t3tools/contracts/agentTools";
+import type { CustomModelEntry } from "@t3tools/contracts/model";
 import {
   DIROUTER_CALLBACK_PATH,
   DIROUTER_PROVIDER_INSTANCES,
@@ -30,6 +31,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as McpClientOAuth from "../mcp/McpClientOAuth.ts";
 import { quoteCliArg } from "../provider/Drivers/CodexHomeLayout.ts";
+import { BUNDLED_MODEL_MANIFEST } from "../provider/ModelManifest.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
 const DEFAULT_SITE_URL = "https://dirouterai.com";
@@ -85,6 +87,46 @@ const PLATFORM_PROVIDERS: Record<string, ReadonlyArray<DirouterProvider>> = {
 };
 // Codex reads the key from this variable, so it never sits in its launch arguments.
 const CODEX_KEY_VARIABLE = "DIROUTER_API_KEY";
+const PROVIDERS = ["claude", "codex"] as const satisfies ReadonlyArray<DirouterProvider>;
+const DRIVERS: Record<DirouterProvider, ProviderDriverKind> = {
+  claude: ProviderDriverKind.make("claudeAgent"),
+  codex: ProviderDriverKind.make("codex"),
+};
+
+const decodeClaudeModels = HttpClientResponse.schemaBodyJson(
+  Schema.Struct({ data: Schema.Array(Schema.Struct({ id: Schema.String })) }),
+);
+const decodeCodexModels = HttpClientResponse.schemaBodyJson(
+  Schema.Struct({
+    models: Schema.Array(
+      Schema.Struct({
+        slug: Schema.String,
+        display_name: Schema.optional(Schema.NullOr(Schema.String)),
+        visibility: Schema.optional(Schema.NullOr(Schema.String)),
+        supported_reasoning_levels: Schema.optional(
+          Schema.NullOr(Schema.Array(Schema.Struct({ effort: Schema.String }))),
+        ),
+      }),
+    ),
+  }),
+);
+
+/**
+ * The models an agent's instance lists: what the key's group serves. Served models the agent
+ * doesn't know become custom models, and the ones it knows that aren't served are hidden.
+ */
+function modelSetup(provider: DirouterProvider, served: ReadonlyArray<CustomModelEntry>) {
+  const builtIn = BUNDLED_MODEL_MANIFEST.providers?.[DRIVERS[provider]]?.models ?? [];
+  const known = new Set(builtIn.flatMap((model) => [model.slug, ...(model.aliases ?? [])]));
+  const offered = new Set(served.map((model) => model.slug));
+  return {
+    customModels: served.filter((model) => !known.has(model.slug)),
+    hidden: builtIn.map((model) => ({
+      model: model.slug,
+      hidden: ![model.slug, ...(model.aliases ?? [])].some((id) => offered.has(id)),
+    })),
+  };
+}
 
 /** The site redirects only to https, or to this machine over http. */
 function isServedCallback(value: string) {
@@ -106,25 +148,28 @@ function providerInstance(
   provider: DirouterProvider,
   siteUrl: string,
   key: string,
+  customModels: ReadonlyArray<CustomModelEntry>,
 ): ProviderInstanceConfig {
   if (provider === "claude") {
     return {
-      driver: ProviderDriverKind.make("claudeAgent"),
+      driver: DRIVERS.claude,
       displayName: "Claude (dirouter)",
       environment: [
         { name: "ANTHROPIC_BASE_URL", value: siteUrl, sensitive: false },
         { name: "ANTHROPIC_AUTH_TOKEN", value: key, sensitive: true },
         { name: "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", value: "1", sensitive: false },
       ],
+      config: { customModels },
     };
   }
   const setting = (name: string, value: string | boolean) =>
     `-c ${quoteCliArg(`${name}=${JSON.stringify(value)}`)}`;
   return {
-    driver: ProviderDriverKind.make("codex"),
+    driver: DRIVERS.codex,
     displayName: "Codex (dirouter)",
     environment: [{ name: CODEX_KEY_VARIABLE, value: key, sensitive: true }],
     config: {
+      customModels,
       launchArgs: [
         setting("model_provider", "dirouter"),
         setting("model_providers.dirouter.name", "dirouter"),
@@ -150,12 +195,18 @@ export class DirouterAccount extends Context.Service<
     readonly startSignIn: (
       input: DirouterSignInStartInput,
     ) => Effect.Effect<{ readonly authorizationUrl: string }, DirouterAccountError>;
-    /** Finishes with the whole address the browser was sent to, pasted back by the user. */
+    /**
+     * Finishes with the whole address the browser was sent to, pasted back by the user, then
+     * connects each agent that isn't connected yet.
+     */
     readonly completeSignIn: (callbackUrl: string) => Effect.Effect<void, DirouterAccountError>;
     /** Finishes with the query the site sent to the callback this environment serves. */
     readonly completeRedirect: (search: string) => Effect.Effect<void, DirouterAccountError>;
     readonly signOut: Effect.Effect<void, DirouterAccountError>;
-    /** Creates an API key in the group and adds, or replaces, the agent's dirouter instance. */
+    /**
+     * Creates an API key in the group and adds, or replaces, the agent's dirouter instance,
+     * listing the models the group serves.
+     */
     readonly connectProvider: (
       input: DirouterConnectProviderInput,
     ) => Effect.Effect<void, DirouterAccountError>;
@@ -271,6 +322,45 @@ const make = Effect.gen(function* () {
     } as const;
   }).pipe(Effect.withSpan("DirouterAccount.account"));
 
+  /** What the key's group serves to the agent; none when the site doesn't say. */
+  const servedModels = Effect.fn("DirouterAccount.servedModels")(function* (
+    provider: DirouterProvider,
+    key: string,
+  ) {
+    const response = yield* http
+      .execute(
+        HttpClientRequest.get(`${siteUrl}/v1/models`).pipe(
+          HttpClientRequest.bearerToken(key),
+          HttpClientRequest.acceptJson,
+          // The catalog the site keeps for Codex: only what its Responses API can run.
+          provider === "codex"
+            ? HttpClientRequest.setUrlParam("format", "codex")
+            : (request) => request,
+        ),
+      )
+      .pipe(
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+        Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+        Effect.flatMap(HttpClientResponse.filterStatusOk),
+        Effect.timeout("15 seconds"),
+      );
+    if (provider === "claude") {
+      // A composite group lists every platform's models; Claude Code runs Claude's.
+      return (yield* decodeClaudeModels(response)).data.flatMap(
+        ({ id }): ReadonlyArray<CustomModelEntry> =>
+          id.startsWith("claude") ? [{ slug: id }] : [],
+      );
+    }
+    return (yield* decodeCodexModels(response)).models.flatMap(
+      (model): ReadonlyArray<CustomModelEntry> =>
+        // Image and video models are listed with no reasoning; an agent can't run on them.
+        (model.visibility ?? "list") !== "list" ||
+        !model.supported_reasoning_levels?.some((level) => level.effort !== "none")
+          ? []
+          : [{ slug: model.slug, ...(model.display_name ? { name: model.display_name } : {}) }],
+    );
+  });
+
   const startSignIn = Effect.fn("DirouterAccount.startSignIn")(function* (
     input: DirouterSignInStartInput,
   ) {
@@ -284,10 +374,89 @@ const make = Effect.gen(function* () {
     return started;
   });
 
+  const saveFailed = () =>
+    new DirouterAccountError({ detail: "Couldn't save the dirouter provider. Try again." });
+  const toError = (failure: ToolFailure, refused: string) =>
+    new DirouterAccountError({
+      detail:
+        failure.reason === "signedOut"
+          ? "Sign in to dirouter first."
+          : failure.reason === "refused"
+            ? refused
+            : "Couldn't reach dirouter. Try again.",
+    });
+
+  const connect = Effect.fn("DirouterAccount.connect")(function* (
+    provider: DirouterProvider,
+    groupId: number,
+  ) {
+    const idempotencyKey = Base64Url.encode(yield* random.randomBytes(16));
+    const created = yield* callTool(
+      "user_create_api_key",
+      { idempotency_key: idempotencyKey, body: { name: "T3 Code", group_id: groupId } },
+      decodeCreatedKey,
+    ).pipe(
+      Effect.mapError((failure) =>
+        toError(
+          failure,
+          "dirouter didn't create an API key. If you allowed read-only access, sign out, sign in again and allow changes.",
+        ),
+      ),
+    );
+    // Without the site's list the agent keeps its own models, so it still connects.
+    const served = yield* servedModels(provider, created.key).pipe(Effect.orElseSucceed(() => []));
+    const { customModels, hidden } =
+      served.length === 0 ? { customModels: [], hidden: [] } : modelSetup(provider, served);
+    const instanceId = DIROUTER_PROVIDER_INSTANCES[provider];
+    yield* settings
+      .updateProviderInstance(
+        {
+          operation: "upsert",
+          instanceId,
+          instance: providerInstance(provider, siteUrl, created.key, customModels),
+        },
+        { setModelsHidden: hidden.map((change) => ({ provider: instanceId, ...change })) },
+      )
+      .pipe(Effect.mapError(saveFailed));
+  });
+
+  const connectProvider = Effect.fn("DirouterAccount.connectProvider")(function* (
+    input: DirouterConnectProviderInput,
+  ) {
+    const groups = yield* readGroups.pipe(
+      Effect.mapError((failure) => toError(failure, "dirouter didn't list your groups.")),
+    );
+    // The key must bill to a group of the agent's own platform, or its requests are refused.
+    if (!groups.some((group) => group.id === input.groupId && group.provider === input.provider)) {
+      return yield* new DirouterAccountError({ detail: "That group isn't available any more." });
+    }
+    yield* connect(input.provider, input.groupId);
+  });
+
+  /** Each agent that has no instance yet is connected to the first group the site lists for it. */
+  const connectMissing = Effect.gen(function* () {
+    const [{ providerInstances }, groups] = yield* Effect.all([settings.getSettings, readGroups], {
+      concurrency: 2,
+    });
+    yield* Effect.forEach(
+      PROVIDERS,
+      (provider) => {
+        const group = groups.find((candidate) => candidate.provider === provider);
+        return group === undefined ||
+          providerInstances[DIROUTER_PROVIDER_INSTANCES[provider]] !== undefined
+          ? Effect.void
+          : connect(provider, group.id).pipe(Effect.ignore);
+      },
+      { concurrency: 2, discard: true },
+    );
+  }).pipe(Effect.withSpan("DirouterAccount.connectMissing"));
+
   const completeSignIn = Effect.fn("DirouterAccount.completeSignIn")(function* (
     callbackUrl: string,
   ) {
     yield* oauth.complete(server, callbackUrl).pipe(Effect.mapError(fail));
+    // A sign-in that can't set an agent up is still a sign-in; the Account page offers each one.
+    yield* connectMissing.pipe(Effect.ignore);
   });
 
   const completeRedirect = Effect.fn("DirouterAccount.completeRedirect")(function* (
@@ -302,50 +471,6 @@ const make = Effect.gen(function* () {
   const signOut = oauth
     .signOut(server)
     .pipe(Effect.mapError(fail), Effect.withSpan("DirouterAccount.signOut"));
-
-  const saveFailed = () =>
-    new DirouterAccountError({ detail: "Couldn't save the dirouter provider. Try again." });
-
-  const connectProvider = Effect.fn("DirouterAccount.connectProvider")(function* (
-    input: DirouterConnectProviderInput,
-  ) {
-    const toError = (failure: ToolFailure, refused: string) =>
-      new DirouterAccountError({
-        detail:
-          failure.reason === "signedOut"
-            ? "Sign in to dirouter first."
-            : failure.reason === "refused"
-              ? refused
-              : "Couldn't reach dirouter. Try again.",
-      });
-    const groups = yield* readGroups.pipe(
-      Effect.mapError((failure) => toError(failure, "dirouter didn't list your groups.")),
-    );
-    // The key must bill to a group of the agent's own platform, or its requests are refused.
-    if (!groups.some((group) => group.id === input.groupId && group.provider === input.provider)) {
-      return yield* new DirouterAccountError({ detail: "That group isn't available any more." });
-    }
-    const idempotencyKey = Base64Url.encode(yield* random.randomBytes(16));
-    const created = yield* callTool(
-      "user_create_api_key",
-      { idempotency_key: idempotencyKey, body: { name: "T3 Code", group_id: input.groupId } },
-      decodeCreatedKey,
-    ).pipe(
-      Effect.mapError((failure) =>
-        toError(
-          failure,
-          "dirouter didn't create an API key. If you allowed read-only access, sign out, sign in again and allow changes.",
-        ),
-      ),
-    );
-    yield* settings
-      .updateProviderInstance({
-        operation: "upsert",
-        instanceId: DIROUTER_PROVIDER_INSTANCES[input.provider],
-        instance: providerInstance(input.provider, siteUrl, created.key),
-      })
-      .pipe(Effect.mapError(saveFailed));
-  });
 
   const disconnectProvider = Effect.fn("DirouterAccount.disconnectProvider")(function* (
     provider: DirouterProvider,

@@ -208,7 +208,10 @@ function AccountSections({ environmentId }: { readonly environmentId: Environmen
                 <T>Finish signing in on dirouter, then come back here.</T>
               </span>
             ) : (
-              <T>Sign in to see your balance and use dirouter with your agents.</T>
+              <T>
+                Sign in to connect your agents. Each gets an API key and the models your dirouter
+                account offers.
+              </T>
             )
           }
           control={
@@ -279,7 +282,7 @@ function AccountSections({ environmentId }: { readonly environmentId: Environmen
       <SettingsSection
         id="dirouter-agents"
         title={gt`Agents`}
-        description={gt`Connecting an agent creates an API key on dirouter and adds it to your providers. Its requests spend your dirouter balance.`}
+        description={gt`Connecting an agent creates an API key on dirouter and adds it to your providers with the models your account offers. Its requests spend your dirouter balance.`}
       >
         {PROVIDERS.map((provider) => (
           <ProviderRow
