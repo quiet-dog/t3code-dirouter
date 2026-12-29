@@ -87,6 +87,11 @@ const PLATFORM_PROVIDERS: Record<string, ReadonlyArray<DirouterProvider>> = {
 };
 // Codex reads the key from this variable, so it never sits in its launch arguments.
 const CODEX_KEY_VARIABLE = "DIROUTER_API_KEY";
+/** The variable of an agent's instance that holds its API key. */
+const KEY_VARIABLES: Record<DirouterProvider, string> = {
+  claude: "ANTHROPIC_AUTH_TOKEN",
+  codex: CODEX_KEY_VARIABLE,
+};
 const PROVIDERS = ["claude", "codex"] as const satisfies ReadonlyArray<DirouterProvider>;
 const DRIVERS: Record<DirouterProvider, ProviderDriverKind> = {
   claude: ProviderDriverKind.make("claudeAgent"),
@@ -156,7 +161,7 @@ function providerInstance(
       displayName: "Claude (dirouter)",
       environment: [
         { name: "ANTHROPIC_BASE_URL", value: siteUrl, sensitive: false },
-        { name: "ANTHROPIC_AUTH_TOKEN", value: key, sensitive: true },
+        { name: KEY_VARIABLES.claude, value: key, sensitive: true },
         { name: "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", value: "1", sensitive: false },
       ],
       config: { customModels },
@@ -167,7 +172,7 @@ function providerInstance(
   return {
     driver: DRIVERS.codex,
     displayName: "Codex (dirouter)",
-    environment: [{ name: CODEX_KEY_VARIABLE, value: key, sensitive: true }],
+    environment: [{ name: KEY_VARIABLES.codex, value: key, sensitive: true }],
     config: {
       customModels,
       launchArgs: [
@@ -197,7 +202,7 @@ export class DirouterAccount extends Context.Service<
     ) => Effect.Effect<{ readonly authorizationUrl: string }, DirouterAccountError>;
     /**
      * Finishes with the whole address the browser was sent to, pasted back by the user, then
-     * connects each agent that isn't connected yet.
+     * connects each agent that isn't connected yet or whose API key the site no longer accepts.
      */
     readonly completeSignIn: (callbackUrl: string) => Effect.Effect<void, DirouterAccountError>;
     /** Finishes with the query the site sent to the callback this environment serves. */
@@ -322,12 +327,9 @@ const make = Effect.gen(function* () {
     } as const;
   }).pipe(Effect.withSpan("DirouterAccount.account"));
 
-  /** What the key's group serves to the agent; none when the site doesn't say. */
-  const servedModels = Effect.fn("DirouterAccount.servedModels")(function* (
-    provider: DirouterProvider,
-    key: string,
-  ) {
-    const response = yield* http
+  /** The site's model list for an agent, asked with one of the account's API keys. */
+  const requestModels = (provider: DirouterProvider, key: string) =>
+    http
       .execute(
         HttpClientRequest.get(`${siteUrl}/v1/models`).pipe(
           HttpClientRequest.bearerToken(key),
@@ -341,9 +343,17 @@ const make = Effect.gen(function* () {
       .pipe(
         Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
         Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-        Effect.flatMap(HttpClientResponse.filterStatusOk),
         Effect.timeout("15 seconds"),
       );
+
+  /** What the key's group serves to the agent; none when the site doesn't say. */
+  const servedModels = Effect.fn("DirouterAccount.servedModels")(function* (
+    provider: DirouterProvider,
+    key: string,
+  ) {
+    const response = yield* requestModels(provider, key).pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+    );
     if (provider === "claude") {
       // A composite group lists every platform's models; Claude Code runs Claude's.
       return (yield* decodeClaudeModels(response)).data.flatMap(
@@ -433,30 +443,49 @@ const make = Effect.gen(function* () {
     yield* connect(input.provider, input.groupId);
   });
 
-  /** Each agent that has no instance yet is connected to the first group the site lists for it. */
-  const connectMissing = Effect.gen(function* () {
+  /**
+   * Whether the site says an agent's key is gone: the account's owner deleted it, alone or with
+   * the sign-in that made it. No answer, or any other one, isn't a no.
+   */
+  const keyRefused = (provider: DirouterProvider, key: string) =>
+    requestModels(provider, key).pipe(
+      Effect.map((response) => response.status === 401),
+      Effect.orElseSucceed(() => false),
+    );
+
+  /**
+   * Each agent with no instance yet, or with one whose key the site refuses, is connected to the
+   * first group the site lists for it. An instance without a key of its own (none, or one kept
+   * in a secret provider) was changed by hand and stays.
+   */
+  const connectUnusable = Effect.gen(function* () {
     const [{ providerInstances }, groups] = yield* Effect.all([settings.getSettings, readGroups], {
       concurrency: 2,
     });
     yield* Effect.forEach(
       PROVIDERS,
-      (provider) => {
+      Effect.fnUntraced(function* (provider) {
         const group = groups.find((candidate) => candidate.provider === provider);
-        return group === undefined ||
-          providerInstances[DIROUTER_PROVIDER_INSTANCES[provider]] !== undefined
-          ? Effect.void
-          : connect(provider, group.id).pipe(Effect.ignore);
-      },
+        if (group === undefined) return;
+        const instance = providerInstances[DIROUTER_PROVIDER_INSTANCES[provider]];
+        if (instance !== undefined) {
+          const key = instance.environment?.find(
+            (variable) => variable.name === KEY_VARIABLES[provider],
+          )?.value;
+          if (typeof key !== "string" || key === "" || !(yield* keyRefused(provider, key))) return;
+        }
+        yield* connect(provider, group.id).pipe(Effect.ignore);
+      }),
       { concurrency: 2, discard: true },
     );
-  }).pipe(Effect.withSpan("DirouterAccount.connectMissing"));
+  }).pipe(Effect.withSpan("DirouterAccount.connectUnusable"));
 
   const completeSignIn = Effect.fn("DirouterAccount.completeSignIn")(function* (
     callbackUrl: string,
   ) {
     yield* oauth.complete(server, callbackUrl).pipe(Effect.mapError(fail));
     // A sign-in that can't set an agent up is still a sign-in; the Account page offers each one.
-    yield* connectMissing.pipe(Effect.ignore);
+    yield* connectUnusable.pipe(Effect.ignore);
   });
 
   const completeRedirect = Effect.fn("DirouterAccount.completeRedirect")(function* (
