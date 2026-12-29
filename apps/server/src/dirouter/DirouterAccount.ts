@@ -1,16 +1,18 @@
+import type { ResolvedMcpServer } from "@t3tools/contracts/agentTools";
 import {
   DIROUTER_CALLBACK_PATH,
   DIROUTER_PROVIDER_INSTANCES,
   DirouterAccountError,
-  ProviderDriverKind,
   type DirouterAccount as Account,
   type DirouterConnectProviderInput,
   type DirouterGroup,
   type DirouterProvider,
   type DirouterSignInStartInput,
+} from "@t3tools/contracts/dirouter";
+import {
+  ProviderDriverKind,
   type ProviderInstanceConfig,
-  type ResolvedMcpServer,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -18,15 +20,13 @@ import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import {
-  FetchHttpClient,
-  HttpClient,
-  HttpClientRequest,
-  HttpClientResponse,
-  HttpRouter,
-  HttpServerRequest,
-  HttpServerResponse,
-} from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as McpClientOAuth from "../mcp/McpClientOAuth.ts";
 import { quoteCliArg } from "../provider/Drivers/CodexHomeLayout.ts";

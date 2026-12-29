@@ -1,10 +1,10 @@
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   DIROUTER_CALLBACK_PATH,
   DIROUTER_PROVIDER_INSTANCES,
   type DirouterGroup,
   type DirouterProvider,
-  type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/dirouter";
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
 import { T, useGT, useLocale, useMessages } from "gt-react";
