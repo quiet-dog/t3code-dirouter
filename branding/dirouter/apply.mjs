@@ -11,6 +11,11 @@ import * as NodeURL from "node:url";
 const UPSTREAM_NAME = "T3 Code";
 const NAME = "dirouter Code";
 const APP_ID = "com.dirouter.code";
+// Upstream's app id, as macOS and Windows write it and as Linux desktop entries do.
+const UPSTREAM_IDS = [
+  ["com.t3tools.t3code", APP_ID],
+  ["com.t3tools.T3Code", "com.dirouter.Code"],
+];
 // The default state folder in the user's home, and the browser profile folder.
 const HOME_DIR = ".dirouter-code";
 const PROFILE_DIR = "dirouter-code";
@@ -114,7 +119,21 @@ export const T3_WORDMARK_PATH =
 `,
 };
 
-/** Where the product name is replaced wherever it is written. */
+/** Files named after the app id. What refers to them is renamed with every other mention of the id. */
+const MOVES = [
+  [
+    "apps/desktop/resources/linux/com.t3tools.t3code.metainfo.xml",
+    `apps/desktop/resources/linux/${APP_ID}.metainfo.xml`,
+  ],
+];
+
+/** The phone apps are upstream's own: their store pages and app links keep upstream's id. */
+const KEEPS_UPSTREAM_ID = new Set([
+  "packages/client-runtime/src/appStore.ts",
+  "apps/web/src/components/settings/MobileAppSettingsRow.tsx",
+]);
+
+/** Where the product name and the app id are replaced wherever they are written. */
 const NAME_ROOTS = [
   "apps/desktop",
   "apps/server",
@@ -134,6 +153,9 @@ const NAME_EXTENSIONS = new Set([
   ".html",
   ".xml",
   ".webmanifest",
+  // The disk image's background and the Windows installer's script name the product too.
+  ".svg",
+  ".nsh",
 ]);
 const SKIPPED_DIRECTORIES = new Set([
   "node_modules",
@@ -142,6 +164,7 @@ const SKIPPED_DIRECTORIES = new Set([
   ".turbo",
   ".vite",
   "translations",
+  ".well-known",
 ]);
 
 /** Catalogs keyed by a hash of the English message: renaming the product in source changes every such key. */
@@ -184,13 +207,30 @@ function* textFiles(entry) {
   }
 }
 
+function moveFiles() {
+  for (const [from, to] of MOVES) {
+    if (!NodeFS.existsSync(NodePath.join(repoRoot, from)))
+      fail(`${from} is gone: nothing to rename`);
+    NodeFS.renameSync(NodePath.join(repoRoot, from), NodePath.join(repoRoot, to));
+  }
+}
+
+function replacementsFor(file) {
+  const keepsId = KEEPS_UPSTREAM_ID.has(NodePath.relative(repoRoot, file).replaceAll("\\", "/"));
+  return [[UPSTREAM_NAME, NAME], ...(keepsId ? [] : UPSTREAM_IDS)];
+}
+
 function renameEverywhere() {
   let files = 0;
   for (const root of NAME_ROOTS) {
     for (const file of textFiles(NodePath.join(repoRoot, root))) {
       const source = NodeFS.readFileSync(file, "utf8");
-      if (!source.includes(UPSTREAM_NAME)) continue;
-      NodeFS.writeFileSync(file, source.replaceAll(UPSTREAM_NAME, NAME));
+      const next = replacementsFor(file).reduce(
+        (text, [from, to]) => text.replaceAll(from, to),
+        source,
+      );
+      if (next === source) continue;
+      NodeFS.writeFileSync(file, next);
       files += 1;
     }
   }
@@ -300,8 +340,10 @@ function leftovers() {
       ? NodeFS.readdirSync(entry).map((file) => NodePath.join(entry, file))
       : [...textFiles(entry)];
     for (const file of files) {
-      if (NodeFS.readFileSync(file, "utf8").includes(UPSTREAM_NAME))
+      const source = NodeFS.readFileSync(file, "utf8");
+      if (replacementsFor(file).some(([from]) => source.includes(from))) {
         found.push(NodePath.relative(repoRoot, file));
+      }
     }
   }
   return found;
@@ -312,11 +354,12 @@ if (!process.argv.includes("--in-place")) {
 }
 applyRules();
 writeFiles();
+moveFiles();
 const files = renameEverywhere();
 copyOverlay();
 const messages = CATALOG_APPS.map((app) => `${app}: ${regenerateCatalogs(app)}`);
 const left = leftovers();
-if (left.length > 0) fail(`"${UPSTREAM_NAME}" is still written in:\n  ${left.join("\n  ")}`);
+if (left.length > 0) fail(`upstream's name or app id is still written in:\n  ${left.join("\n  ")}`);
 console.log(
-  `dirouter brand: ${RULES.length} rules, the name replaced in ${files} files, messages moved (${messages.join(", ")}).`,
+  `dirouter brand: ${RULES.length} rules, name and app id replaced in ${files} files, messages moved (${messages.join(", ")}).`,
 );
