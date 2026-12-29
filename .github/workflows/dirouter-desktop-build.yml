@@ -5,6 +5,10 @@ name: dirouter desktop build
 # pingdotgg/t3code; this runs the same packaging script with nothing of the
 # official release around it: no signing, no CLI archive, no WSL runtime in
 # the Windows build, and no update feed.
+#
+# The installers are the dirouter Code product: branding/dirouter/apply.mjs
+# renames the checkout before it is built. The repository itself keeps
+# upstream's names, so merging upstream stays free of conflicts.
 
 on:
   workflow_dispatch:
@@ -88,6 +92,11 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
+
+      # After the install: it regenerates the translation catalogs with the
+      # workspace's own gt.
+      - name: Apply the dirouter brand
+        run: node branding/dirouter/apply.mjs --in-place
 
       # GITHUB_REPOSITORY would make the script bake this repository's GitHub
       # releases in as the update feed. Nothing is published there, so the
