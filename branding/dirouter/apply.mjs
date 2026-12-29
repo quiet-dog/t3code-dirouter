@@ -41,6 +41,14 @@ const RULES = [
     `"${APP_ID}.dev" : "${APP_ID}"`,
     1,
   ],
+  // The publisher the operating system shows: the file properties on Windows, the copyright on macOS.
+  ["scripts/build-desktop-artifact.ts", 'author: "T3 Tools",', 'author: "dirouter",', 1],
+  [
+    "apps/desktop/resources/linux/com.t3tools.t3code.metainfo.xml",
+    "<name>T3 Tools Inc.</name>",
+    "<name>dirouter</name>",
+    1,
+  ],
   // Its own state, so it runs next to an installed T3 Code without sharing a database.
   [
     "apps/server/src/os-jank.ts",
@@ -104,9 +112,21 @@ const RULES = [
   ],
 ];
 
+/** The dirouter mark (dirouter-web/public/logo.svg), in a 1240 square view box. */
+const MARK_PATH =
+  "M38 370A615 603 0 1 1 5 785A464 407 0 1 0 38 370ZM258 219.6A464 407 0 0 1 364 197L364 1005A464 407 0 0 1 258 982.4Z";
+const GLYPHS_FILE = "apps/web/src/components/t3WordmarkPath.ts";
+/** Pictures that draw the "T3" glyphs themselves: the disk image's backgrounds. */
+const GLYPH_PICTURES = [
+  "apps/desktop/resources/dmg/dmg-background-latest.svg",
+  "apps/desktop/resources/dmg/dmg-background-nightly.svg",
+];
+const GLYPH_FRAME = '<svg x="32" y="23" width="30" height="18" viewBox="15.5309 37 94.3941 56.96"';
+const MARK_FRAME = '<svg x="32" y="19" width="26" height="26" viewBox="0 0 1240 1240"';
+
 /** Whole files. The wordmark's glyphs become the dirouter mark, for the sidebar and the canvas renderers. */
 const FILES = {
-  "apps/web/src/components/t3WordmarkPath.ts": `/** The dirouter mark, in a 1240 square view box. Shared with canvas renderers. */
+  [GLYPHS_FILE]: `/** The dirouter mark, in a 1240 square view box. Shared with canvas renderers. */
 export const T3_WORDMARK_VIEWBOX = {
   x: 0,
   y: 0,
@@ -115,7 +135,7 @@ export const T3_WORDMARK_VIEWBOX = {
 } as const;
 
 export const T3_WORDMARK_PATH =
-  "M38 370A615 603 0 1 1 5 785A464 407 0 1 0 38 370ZM258 219.6A464 407 0 0 1 364 197L364 1005A464 407 0 0 1 258 982.4Z";
+  "${MARK_PATH}";
 `,
 };
 
@@ -183,6 +203,24 @@ function applyRules() {
     if (found !== count)
       fail(`${file}: expected ${count} of ${JSON.stringify(from)}, found ${found}`);
     NodeFS.writeFileSync(filePath, source.replaceAll(from, to));
+  }
+}
+
+function replaceGlyphs() {
+  const glyphs = /T3_WORDMARK_PATH =\s*"([^"]+)"/u.exec(
+    NodeFS.readFileSync(NodePath.join(repoRoot, GLYPHS_FILE), "utf8"),
+  )?.[1];
+  if (glyphs === undefined) fail(`${GLYPHS_FILE} no longer holds the glyphs`);
+  for (const file of GLYPH_PICTURES) {
+    const filePath = NodePath.join(repoRoot, file);
+    const source = NodeFS.readFileSync(filePath, "utf8");
+    if (source.split(glyphs).length !== 2 || source.split(GLYPH_FRAME).length !== 2) {
+      fail(`${file} no longer draws the glyphs the way this replaces them`);
+    }
+    NodeFS.writeFileSync(
+      filePath,
+      source.replace(glyphs, MARK_PATH).replace(GLYPH_FRAME, MARK_FRAME),
+    );
   }
 }
 
@@ -353,6 +391,7 @@ if (!process.argv.includes("--in-place")) {
   fail("this rewrites the checkout it runs in. Pass --in-place, and never commit the result.");
 }
 applyRules();
+replaceGlyphs();
 writeFiles();
 moveFiles();
 const files = renameEverywhere();
