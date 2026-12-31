@@ -381,7 +381,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       );
 
       assert.deepStrictEqual(config.publish, [
-        { provider: "generic", url: "https://dl.example.com/desktop" },
+        { provider: "generic", url: "https://dl.example.com/desktop", channel: "latest" },
       ]);
     }).pipe(
       Effect.provide(

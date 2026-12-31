@@ -3379,7 +3379,13 @@ export const resolveUpdateFeedPublishConfig = Effect.fn("resolveUpdateFeedPublis
     const feedUrl = yield* Config.URL("T3CODE_DESKTOP_UPDATE_FEED_URL").pipe(Config.option);
     return Option.match(feedUrl, {
       onNone: () => undefined,
-      onSome: (url) => ({ provider: "generic" as const, url: url.href }),
+      // Without a channel, electron-builder names the manifest after a version's prerelease tag,
+      // and the app only reads latest*.yml.
+      onSome: (url) => ({
+        provider: "generic" as const,
+        url: url.href,
+        channel: "latest" as const,
+      }),
     });
   },
 );
