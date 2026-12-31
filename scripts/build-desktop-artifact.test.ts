@@ -368,6 +368,35 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
+  it.effect("prefers a self-hosted update feed over the GitHub repository", () =>
+    Effect.gen(function* () {
+      const config = yield* createBuildConfig(
+        "win",
+        "nsis",
+        "0.0.33",
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+
+      assert.deepStrictEqual(config.publish, [
+        { provider: "generic", url: "https://dl.example.com/desktop" },
+      ]);
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({
+            env: {
+              GITHUB_REPOSITORY: "pingdotgg/t3code",
+              T3CODE_DESKTOP_UPDATE_FEED_URL: "https://dl.example.com/desktop",
+            },
+          }),
+        ),
+      ),
+    ),
+  );
+
   it.effect("packages every platform with Node inspector flags off and run-as-Node left on", () =>
     Effect.gen(function* () {
       const fuses = (platform: "mac" | "linux" | "win", target: string, signed: boolean) =>

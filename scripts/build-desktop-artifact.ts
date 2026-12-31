@@ -3373,6 +3373,17 @@ export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig"
   };
 });
 
+/** A build without public GitHub releases serves electron-updater's manifests from its own host. */
+export const resolveUpdateFeedPublishConfig = Effect.fn("resolveUpdateFeedPublishConfig")(
+  function* () {
+    const feedUrl = yield* Config.URL("T3CODE_DESKTOP_UPDATE_FEED_URL").pipe(Config.option);
+    return Option.match(feedUrl, {
+      onNone: () => undefined,
+      onSome: (url) => ({ provider: "generic" as const, url: url.href }),
+    });
+  },
+);
+
 export function resolveDesktopUpdateChannel(version: string): "latest" | "nightly" {
   return /-nightly\.\d{8}\.\d+$/.test(version) ? "nightly" : "latest";
 }
@@ -3488,7 +3499,9 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
   buildConfig.publish = null;
   if (!isDesktopPreviewVersion(version)) {
-    const publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
+    const publishConfig =
+      (yield* resolveUpdateFeedPublishConfig()) ??
+      (yield* resolveGitHubPublishConfig(updateChannel));
     if (publishConfig) {
       buildConfig.publish = [publishConfig];
     } else if (mockUpdates) {
