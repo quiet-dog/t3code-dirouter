@@ -579,3 +579,62 @@ it.effect("returns a managed install the manifest withdraws to the pinned releas
     expect((yield* h.installation.resolve()).version).toBe("0.156.1");
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+it.effect(
+  "falls back to bundled Codex without downloading, while still preferring local Codex",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const bundledRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-bundled-test-" });
+      const bundledCodexDir = `${bundledRoot}/darwin-arm64/codex`;
+      yield* fs.makeDirectory(`${bundledCodexDir}/bin`, { recursive: true });
+      yield* fs.makeDirectory(`${bundledCodexDir}/codex-path`, { recursive: true });
+      yield* fs.writeFileString(
+        `${bundledCodexDir}/codex-package.json`,
+        JSON.stringify({
+          layoutVersion: 1,
+          version: "0.156.1",
+          target: "aarch64-apple-darwin",
+          entrypoint: "bin/codex",
+        }),
+      );
+      for (const entry of ["bin/codex", "bin/codex-code-mode-host", "codex-path/rg"]) {
+        yield* fs.writeFileString(`${bundledCodexDir}/${entry}`, "#!/bin/sh\nexit 0\n", {
+          mode: 0o755,
+        });
+      }
+
+      const withoutLocal = yield* makeHarness({
+        environment: { T3CODE_BUNDLED_TOOLS_DIR: bundledRoot },
+      });
+      expect(yield* withoutLocal.installation.state).toMatchObject({
+        phase: "succeeded",
+        source: "local",
+        installedVersion: "0.156.1",
+        executablePath: `${bundledCodexDir}/bin/codex`,
+        canRemove: false,
+      });
+      expect(yield* withoutLocal.installation.resolve()).toEqual({
+        executablePath: `${bundledCodexDir}/bin/codex`,
+        source: "local",
+        version: "0.156.1",
+        managedVersionDirectory: null,
+      });
+      yield* withoutLocal.installation.start;
+      expect(withoutLocal.downloads()).toBe(0);
+
+      const withLocal = yield* makeHarness({
+        local: { version: "0.156.0" },
+        environment: { T3CODE_BUNDLED_TOOLS_DIR: bundledRoot },
+      });
+      yield* fs.writeFileString(`${withLocal.baseDir}/local/codex-code-mode-host`, "#!/bin/sh\n", {
+        mode: 0o755,
+      });
+      expect(yield* withLocal.installation.resolve()).toEqual({
+        executablePath: withLocal.localBinaryPath,
+        source: "local",
+        version: "0.156.0",
+        managedVersionDirectory: null,
+      });
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);

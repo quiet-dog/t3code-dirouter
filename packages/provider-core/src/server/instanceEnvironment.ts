@@ -1,5 +1,6 @@
 import type { ProviderInstanceEnvironment } from "@t3tools/contracts/providerInstance";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
+import { bundledCliInstallDirectories } from "@t3tools/shared/bundledTools";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { vendorCliInstallDirectories } from "@t3tools/shared/vendorCliInstall";
 import * as Effect from "effect/Effect";
@@ -30,11 +31,24 @@ export const withVendorCliInstallPath = Effect.fnUntraced(function* (
     return windows ? trimmed.toLowerCase() : trimmed;
   };
   const present = new Set(current.split(delimiter).map(normalize));
-  const missing = vendorCliInstallDirectories({
-    platform,
-    home: yield* HostProcess.HomeDirectory,
-    env: installEnv,
-  }).filter((directory) => !present.has(normalize(directory)));
+  const candidateDirectories = [
+    ...vendorCliInstallDirectories({
+      platform,
+      home: yield* HostProcess.HomeDirectory,
+      env: installEnv,
+    }),
+    ...bundledCliInstallDirectories({
+      platform,
+      arch: yield* HostProcess.Architecture,
+      env: installEnv,
+    }),
+  ];
+  const missing = candidateDirectories.filter((directory) => {
+    const normalized = normalize(directory);
+    if (present.has(normalized)) return false;
+    present.add(normalized);
+    return true;
+  });
   if (missing.length === 0) return env;
   return { ...env, [key]: [current, ...missing].join(delimiter) };
 });

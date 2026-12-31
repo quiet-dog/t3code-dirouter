@@ -1,5 +1,6 @@
 import * as NodeOS from "node:os";
 
+import { BUNDLED_TOOLS_DIR_ENV, BUNDLED_TOOLS_RESOURCE_DIR } from "@t3tools/shared/bundledTools";
 import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
 import { currentDesktopBootstrapToken } from "@t3tools/shared/desktopBootstrapToken";
 import {
@@ -220,6 +221,20 @@ const resolveResourceMonitorPath = Effect.fn(
 
   return Option.none<string>();
 });
+
+const resolveBundledToolsDir = Effect.fn("desktop.backendConfiguration.resolveBundledToolsDir")(
+  function* () {
+    const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    // The build stages bundled CLIs only into a packaged app's resources.
+    if (!environment.isPackaged) return Option.none<string>();
+    const fileSystem = yield* FileSystem.FileSystem;
+    const directory = environment.path.join(environment.resourcesPath, BUNDLED_TOOLS_RESOURCE_DIR);
+    const stat = yield* fileSystem.stat(directory).pipe(Effect.option);
+    return Option.isSome(stat) && stat.value.type === "Directory"
+      ? Option.some(directory)
+      : Option.none<string>();
+  },
+);
 
 const readPersistedBackendObservabilitySettings = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -534,6 +549,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
   function* (
     input: SharedBootstrapInput & {
       readonly resourceMonitorPath: Option.Option<string>;
+      readonly bundledToolsDir: Option.Option<string>;
       readonly cliPath: Option.Option<string>;
       readonly shellEnvironmentPrepared: boolean;
       readonly desktopAppUpdate: boolean;
@@ -588,6 +604,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
         ELECTRON_RUN_AS_NODE: "1",
         T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         T3CODE_CLI_PATH: Option.getOrUndefined(input.cliPath),
+        [BUNDLED_TOOLS_DIR_ENV]: Option.getOrUndefined(input.bundledToolsDir),
         [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
       },
       extendEnv: true,
@@ -900,6 +917,10 @@ export const make = Effect.gen(function* () {
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
     );
+    const bundledToolsDir = yield* resolveBundledToolsDir().pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+    );
     const cliPath = yield* DesktopCliShim.install.pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
@@ -908,6 +929,7 @@ export const make = Effect.gen(function* () {
     return yield* resolvePrimaryStartConfig({
       ...shared,
       resourceMonitorPath,
+      bundledToolsDir,
       cliPath,
       shellEnvironmentPrepared,
       desktopAppUpdate: yield* Ref.get(desktopState.canInstallUpdates),

@@ -40,6 +40,7 @@ import {
   validateWindowsPackagedPayload,
   verifyPackagedBundleIsSelfContained,
   WindowsPackagedPayloadValidationError,
+  stageClaudeBundledBinaries,
   stageCursorSdkPlatformPackages,
   WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT,
   WINDOWS_SERVER_ASAR_IGNORE_GLOBS,
@@ -1245,6 +1246,45 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           "libonnxruntime.1.dylib",
           "onnxruntime_binding.node",
         ]);
+      }),
+    ),
+  );
+
+  it.effect("stages bundled Claude binaries outside node_modules", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const stageDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-stage-claude-bundled-",
+        });
+        const storePkgDir = path.join(
+          stageDir,
+          "node_modules/.pnpm/@anthropic-ai+claude-agent-sdk-darwin-arm64@0.3.326/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64",
+        );
+        yield* fs.makeDirectory(storePkgDir, { recursive: true });
+        yield* fs.writeFileString(path.join(storePkgDir, "claude"), "#!/bin/sh\necho claude\n");
+        const linkParent = path.join(stageDir, "node_modules/@anthropic-ai");
+        yield* fs.makeDirectory(linkParent, { recursive: true });
+        const linkPath = path.join(linkParent, "claude-agent-sdk-darwin-arm64");
+        if (symlinksSupported) {
+          yield* fs.symlink(storePkgDir, linkPath);
+        } else {
+          yield* fs.copy(storePkgDir, linkPath);
+        }
+
+        const bundledToolsDir = path.join(stageDir, "apps/desktop/prod-resources/bundled-tools");
+        yield* stageClaudeBundledBinaries({
+          stageAppDir: stageDir,
+          bundledToolsDir,
+          platform: "mac",
+          arch: "arm64",
+        });
+
+        const stagedBinary = path.join(bundledToolsDir, "darwin-arm64/claude/bin/claude");
+        const stat = yield* fs.stat(stagedBinary);
+        assert.equal(stat.type, "File");
+        assert.isAbove(Number(stat.size), 0);
       }),
     ),
   );

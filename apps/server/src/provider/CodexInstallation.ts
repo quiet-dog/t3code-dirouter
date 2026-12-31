@@ -3,7 +3,9 @@ import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ProviderInstallState } from "@t3tools/contracts/providerSetup";
 import type { ServerProviderCompatibilityAdvisory } from "@t3tools/contracts/server";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
+import { bundledToolsTargetKey, readBundledToolsDirectory } from "@t3tools/shared/bundledTools";
 import { cliArchiveTarCommand, parseChecksums } from "@t3tools/shared/cliRelease";
+import { type CodexReleaseAsset, resolveCodexReleaseAsset } from "@t3tools/shared/codexRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
@@ -68,60 +70,7 @@ const decodeVersion = Schema.decodeUnknownEffect(Version);
 const decodeNpmLatest = Schema.decodeUnknownEffect(Schema.Struct({ version: Version }));
 const encodeRecord = Schema.encodeEffect(Schema.fromJsonString(InstalledRelease));
 const encodeActive = Schema.encodeEffect(Schema.fromJsonString(ActiveRelease));
-export interface CodexReleaseAsset {
-  readonly version: string;
-  readonly target: string;
-  readonly url: string;
-  readonly sha256: string;
-  /** Null for an upstream release, whose package checksum is published without a size. */
-  readonly archiveBytes: number | null;
-}
-const RELEASES: Readonly<Record<string, CodexReleaseAsset>> = {
-  "darwin-arm64": {
-    version: "0.166.0",
-    target: "aarch64-apple-darwin",
-    url: "https://github.com/openai/codex/releases/download/rust-v0.166.0/codex-package-aarch64-apple-darwin.tar.gz",
-    sha256: "55a440cb579f970abe7c79ab181e54b0ea4c419be99f333bbd868eebac9c21f0",
-    archiveBytes: 165951869,
-  },
-  "darwin-x64": {
-    version: "0.166.0",
-    target: "x86_64-apple-darwin",
-    url: "https://github.com/openai/codex/releases/download/rust-v0.166.0/codex-package-x86_64-apple-darwin.tar.gz",
-    sha256: "1cb65690230be5982c654ba2655e3a3b594dce9c55b780e78bfdfeff829d7ad9",
-    archiveBytes: 180076524,
-  },
-  "linux-arm64": {
-    version: "0.166.0",
-    target: "aarch64-unknown-linux-musl",
-    url: "https://github.com/openai/codex/releases/download/rust-v0.166.0/codex-package-aarch64-unknown-linux-musl.tar.gz",
-    sha256: "7821b77dda2e6283fb1f63f3165177a271da8833e857cf673c6ca1c9db3bfcc6",
-    archiveBytes: 187370368,
-  },
-  "linux-x64": {
-    version: "0.166.0",
-    target: "x86_64-unknown-linux-musl",
-    url: "https://github.com/openai/codex/releases/download/rust-v0.166.0/codex-package-x86_64-unknown-linux-musl.tar.gz",
-    sha256: "1d44b28bc4ac9937d7d3532264baa68a507ce364956a0d4ebb856f331cdee254",
-    archiveBytes: 199694962,
-  },
-  "win32-arm64": {
-    version: "0.166.0",
-    target: "aarch64-pc-windows-msvc",
-    url: "https://github.com/openai/codex/releases/download/rust-v0.166.0/codex-package-aarch64-pc-windows-msvc.tar.gz",
-    sha256: "9383152a72f97bb5dd148493c8214e4fed38d805aa2c3297cb3739f7f130becf",
-    archiveBytes: 187024318,
-  },
-  "win32-x64": {
-    version: "0.166.0",
-    target: "x86_64-pc-windows-msvc",
-    url: "https://github.com/openai/codex/releases/download/rust-v0.166.0/codex-package-x86_64-pc-windows-msvc.tar.gz",
-    sha256: "d559bb88e74d471265857b93b7f19bc250dae527673b9191b33534478093f6bc",
-    archiveBytes: 202589789,
-  },
-};
-const resolveCodexReleaseAsset = (platform: NodeJS.Platform, arch: string) =>
-  RELEASES[`${platform}-${arch}`] ?? null;
+export type { CodexReleaseAsset };
 export class CodexInstallationError extends Schema.TaggedError<CodexInstallationError>()(
   "CodexInstallationError",
   {
@@ -537,9 +486,35 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     },
     Effect.orElseSucceed(() => null),
   );
+  const resolveBundled = Effect.fn("CodexInstallation.resolveBundled")(
+    function* () {
+      const bundledRoot = readBundledToolsDirectory(environment, platform);
+      if (!bundledRoot || !asset) return null;
+      const directory = path.join(bundledRoot, bundledToolsTargetKey(platform, arch), "codex");
+      const manifest = yield* readRecord(
+        path.join(directory, "codex-package.json"),
+        PackageManifest,
+      );
+      const executable = yield* fromDirectory(directory, manifest.version, asset.target);
+      const advisory = yield* compatibility(executable.version);
+      return advisory?.status === "supported"
+        ? ({
+            executablePath: executable.executablePath,
+            source: "local",
+            version: executable.version,
+            managedVersionDirectory: null,
+          } satisfies CodexExecutable)
+        : null;
+    },
+    Effect.orElseSucceed(() => null),
+  );
   const resolve = Effect.fn("CodexInstallation.resolve")(function* () {
     const local = yield* resolveLocal();
-    return local ?? (yield* resolveManaged());
+    if (local) return local;
+    const managed = yield* resolveManaged().pipe(Effect.option);
+    if (Option.isSome(managed)) return managed.value;
+    const bundled = yield* resolveBundled();
+    return bundled ?? (yield* resolveManaged());
   });
   const reuseLocal = Effect.fn("CodexInstallation.reuseLocal")(function* () {
     const local = yield* resolveLocal();
@@ -554,6 +529,26 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
           operationId: null,
           installedVersion: local.version,
           executablePath: local.executablePath,
+          downloadedBytes: 0,
+          totalBytes: null,
+          message: null,
+        }) satisfies ProviderInstallState,
+    );
+    return true;
+  });
+  const reuseBundled = Effect.fn("CodexInstallation.reuseBundled")(function* () {
+    const bundled = yield* resolveBundled();
+    if (!bundled) return false;
+    yield* SubscriptionRef.update(
+      state,
+      (current) =>
+        ({
+          ...current,
+          phase: "succeeded",
+          source: "local",
+          operationId: null,
+          installedVersion: bundled.version,
+          executablePath: bundled.executablePath,
           downloadedBytes: 0,
           totalBytes: null,
           message: null,
@@ -838,6 +833,13 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
         if (isRunning(current)) return current;
         if (yield* reuseLocal()) return yield* SubscriptionRef.get(state);
         const installedVersion = yield* keptInstall(managedVersion(current));
+        if (installedVersion === null) {
+          const bundled = yield* resolveBundled();
+          if (bundled && selectManagedRelease(bundled.version, asset, upstream) === null) {
+            yield* reuseBundled();
+            return yield* SubscriptionRef.get(state);
+          }
+        }
         const release = selectManagedRelease(installedVersion, asset, upstream);
         if (!release && installedVersion === null) {
           return yield* installationError(
@@ -943,7 +945,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
                 message: null,
               }) satisfies ProviderInstallState,
           );
-          yield* reuseLocal();
+          if (!(yield* reuseLocal())) yield* reuseBundled();
         }).pipe(Effect.uninterruptible),
       );
     },
@@ -981,7 +983,10 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     }
     yield* SubscriptionRef.update(state, (current) => ({ ...current, canRemove }));
     if (yield* reuseLocal()) return;
-    if (!(yield* fs.exists(activePath))) return;
+    if (!(yield* fs.exists(activePath))) {
+      yield* reuseBundled();
+      return;
+    }
     const active = yield* readRecord(activePath, ActiveRelease);
     const installed = yield* completedRelease(active.version);
     const kept = yield* keptInstall(installed.version);

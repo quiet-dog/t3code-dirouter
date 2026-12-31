@@ -11,6 +11,7 @@ import type {
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider, ServerProviderVersionAdvisory } from "@t3tools/contracts/server";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
+import { isBundledToolPath } from "@t3tools/shared/bundledTools";
 import { compareSemverVersions, satisfiesSemverRange } from "@t3tools/shared/semver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { causeErrorTag } from "@t3tools/shared/observability";
@@ -1523,12 +1524,25 @@ export const resolveProviderMaintenanceCapabilitiesEffect = Effect.fn(
     if (!realCommandPath) {
       return yield* resolver.resolve(null);
     }
+    const platform = yield* HostProcess.Platform;
+    // Read-only binaries inside the app bundle update with the desktop release, not via a CLI updater.
+    if (
+      isBundledToolPath(realCommandPath, { platform, env }) ||
+      isBundledToolPath(resolvedCommandPath, { platform, env })
+    ) {
+      const fallback = yield* resolver.resolve(null);
+      return makeManualOnlyProviderMaintenanceCapabilities({
+        provider: fallback.provider,
+        packageName: null,
+        installPath: realCommandPath,
+      });
+    }
     const context = {
       binaryPath,
       resolvedCommandPath,
       realCommandPath,
       env,
-      platform: yield* HostProcess.Platform,
+      platform,
     };
     const resolved = yield* resolver.resolve(context);
     const update = resolved.update;

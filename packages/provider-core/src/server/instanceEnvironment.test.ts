@@ -224,12 +224,24 @@ describe("withVendorCliInstallPath", () => {
           Path: "C:\\Windows;c:\\users\\ada\\.local\\bin",
           USERPROFILE: "C:\\Users\\ada",
           LOCALAPPDATA: "D:\\Local",
+          T3CODE_BUNDLED_TOOLS_DIR: "C:\\Program Files\\dirouter Code\\resources\\bundled-tools",
         }),
       ).toEqual({
-        Path: "C:\\Windows;c:\\users\\ada\\.local\\bin;D:\\Local\\Programs\\OpenAI\\Codex\\bin;D:\\Local\\agy\\bin",
+        Path: [
+          "C:\\Windows",
+          "c:\\users\\ada\\.local\\bin",
+          "D:\\Local\\Programs\\OpenAI\\Codex\\bin",
+          "D:\\Local\\agy\\bin",
+          "C:\\Program Files\\dirouter Code\\resources\\bundled-tools\\win32-x64\\claude\\bin",
+          "C:\\Program Files\\dirouter Code\\resources\\bundled-tools\\win32-x64\\codex\\bin",
+        ].join(";"),
         USERPROFILE: "C:\\Users\\ada",
         LOCALAPPDATA: "D:\\Local",
+        T3CODE_BUNDLED_TOOLS_DIR: "C:\\Program Files\\dirouter Code\\resources\\bundled-tools",
       });
-    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provideService(HostProcess.Architecture, "x64"),
+    ),
   );
 });

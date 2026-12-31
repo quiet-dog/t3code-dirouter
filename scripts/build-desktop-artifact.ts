@@ -18,6 +18,9 @@ import {
 } from "@electron/asar";
 
 import { fromYaml } from "@t3tools/shared/schemaYaml";
+import { BUNDLED_TOOLS_RESOURCE_DIR, bundledToolsTargetKey } from "@t3tools/shared/bundledTools";
+import { cliArchiveTarCommand } from "@t3tools/shared/cliRelease";
+import { type CodexReleaseAsset, resolveCodexReleaseAsset } from "@t3tools/shared/codexRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
@@ -64,6 +67,10 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -782,10 +789,41 @@ const WindowsPackagedPayloadValidationReason = Schema.Literals([
   "sidecar-invalid",
   "unpacked-native-missing",
   "resource-monitor-missing",
+  "bundled-tools-missing",
   "wsl-runtime-missing",
   "wsl-runtime-invalid",
   "file-limit-exceeded",
 ]);
+
+export class ClaudeBundledBinaryMissingError extends Schema.TaggedError<ClaudeBundledBinaryMissingError>()(
+  "ClaudeBundledBinaryMissingError",
+  {
+    packageName: Schema.String,
+    binaryFileName: Schema.String,
+    candidatePath: Schema.String,
+    platform: BuildPlatform,
+    arch: BuildArch,
+    cause: Schema.optionalKey(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return `Bundled Claude Code binary is missing from ${this.packageName} (${this.candidatePath}).`;
+  }
+}
+
+export class CodexBundledPackageError extends Schema.TaggedError<CodexBundledPackageError>()(
+  "CodexBundledPackageError",
+  {
+    operation: Schema.Literals(["resolve", "download", "extract", "verify"]),
+    detail: Schema.String,
+    cause: Schema.optionalKey(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+const isCodexBundledPackageError = Schema.is(CodexBundledPackageError);
 
 export class WindowsPackagedPayloadValidationError extends Schema.TaggedError<WindowsPackagedPayloadValidationError>()(
   "WindowsPackagedPayloadValidationError",
@@ -807,6 +845,9 @@ export class WindowsPackagedPayloadValidationError extends Schema.TaggedError<Wi
     }
     if (this.reason === "resource-monitor-missing") {
       return "Windows packaged payload is missing the resource monitor executable.";
+    }
+    if (this.reason === "bundled-tools-missing") {
+      return `Windows packaged payload is missing bundled CLI executables: ${(this.missingFiles ?? []).join(", ")}.`;
     }
     if (this.reason === "wsl-runtime-missing") {
       return "Windows packaged payload is missing the WSL runtime archive or SHA-256 sidecar.";
@@ -1022,7 +1063,10 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!apps/desktop/prod-resources/cursor-sdk",
   "!apps/desktop/prod-resources/cursor-sdk/**/*",
   // The installed Claude CLI is supplied explicitly; exclude optional bundled executables, retaining SDK JavaScript.
+  "!**/node_modules/@anthropic-ai/claude-agent-sdk-*",
   "!**/node_modules/@anthropic-ai/claude-agent-sdk-*/**/*",
+  "!apps/desktop/prod-resources/bundled-tools",
+  "!apps/desktop/prod-resources/bundled-tools/**/*",
   "!**/*.map",
   "!**/*.d.cts",
   "!apps/desktop/resources/browser-secret",
@@ -1101,8 +1145,8 @@ export function resolveWindowsServerAsarIgnoreGlobs(arch: typeof BuildArch.Type)
   ];
 }
 
-// Loose files slow NSIS installs. Web assets over LARGE_ASSET_BYTES count toward this too.
-export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 90;
+// Loose files slow NSIS installs. Web assets over LARGE_ASSET_BYTES and bundled CLI binaries count toward this too.
+export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 110;
 export const WINDOWS_SERVER_RESOURCE_SOURCE_DIR = "apps/desktop/prod-resources/windows-server";
 export const WINDOWS_SERVER_EXTRA_RESOURCES = [
   {
@@ -1135,6 +1179,10 @@ export const DESKTOP_EXTRA_RESOURCES = [
   {
     from: "apps/desktop/prod-resources/cursor-sdk",
     to: "node_modules/@cursor",
+  },
+  {
+    from: `apps/desktop/prod-resources/${BUNDLED_TOOLS_RESOURCE_DIR}`,
+    to: BUNDLED_TOOLS_RESOURCE_DIR,
   },
   {
     from: "apps/desktop/prod-resources/resource-monitor",
@@ -1493,6 +1541,394 @@ export function resolveMergedStageDependencies(input: {
     ...resolveFffNativeDependencies(input.platform, input.arch, input.fffNodeVersion),
   };
 }
+
+export function resolveClaudeNativeDependencies(
+  platform: typeof BuildPlatform.Type,
+  arch: typeof BuildArch.Type,
+  version: string,
+): Record<string, string> {
+  const nodePlatform = platform === "mac" ? "darwin" : platform === "win" ? "win32" : "linux";
+  const architectures = arch === "universal" ? (["arm64", "x64"] as const) : [arch];
+  return Object.fromEntries(
+    architectures.map((architecture) => [
+      `@anthropic-ai/claude-agent-sdk-${nodePlatform}-${architecture}`,
+      version,
+    ]),
+  );
+}
+
+const BundledCodexPackageManifest = Schema.Struct({
+  layoutVersion: Schema.Literal(1),
+  version: Schema.String,
+  target: Schema.String,
+  entrypoint: Schema.String,
+});
+const decodeBundledCodexPackageManifest = Schema.decodeEffect(
+  Schema.fromJsonString(BundledCodexPackageManifest),
+);
+
+function buildPlatformToNodePlatform(platform: typeof BuildPlatform.Type): NodeJS.Platform {
+  return platform === "mac" ? "darwin" : platform === "win" ? "win32" : "linux";
+}
+
+function bundledToolRequiredRelativePaths(
+  platform: typeof BuildPlatform.Type,
+  arch: "arm64" | "x64",
+): ReadonlyArray<string> {
+  const nodePlatform = buildPlatformToNodePlatform(platform);
+  const suffix = platform === "win" ? ".exe" : "";
+  const prefix = `${BUNDLED_TOOLS_RESOURCE_DIR}/${bundledToolsTargetKey(nodePlatform, arch)}`;
+  return [
+    `${prefix}/claude/bin/claude${suffix}`,
+    `${prefix}/codex/bin/codex${suffix}`,
+    `${prefix}/codex/bin/codex-code-mode-host${suffix}`,
+    `${prefix}/codex/codex-path/rg${suffix}`,
+  ];
+}
+
+export const stageClaudeBundledBinaries = Effect.fn("stageClaudeBundledBinaries")(
+  function* (input: {
+    readonly stageAppDir: string;
+    readonly bundledToolsDir: string;
+    readonly platform: typeof BuildPlatform.Type;
+    readonly arch: typeof BuildArch.Type;
+  }) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const nodePlatform = buildPlatformToNodePlatform(input.platform);
+    const architectures = input.arch === "universal" ? (["arm64", "x64"] as const) : [input.arch];
+    const binaryFileName = input.platform === "win" ? "claude.exe" : "claude";
+
+    for (const architecture of architectures) {
+      const packageShortName = `claude-agent-sdk-${nodePlatform}-${architecture}`;
+      const packageName = `@anthropic-ai/${packageShortName}`;
+      const packageLinkDir = path.join(
+        input.stageAppDir,
+        "node_modules",
+        "@anthropic-ai",
+        packageShortName,
+      );
+      const candidatePath = path.join(packageLinkDir, binaryFileName);
+      const sourcePath = yield* fs.realPath(candidatePath).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ClaudeBundledBinaryMissingError({
+              packageName,
+              binaryFileName,
+              candidatePath,
+              platform: input.platform,
+              arch: input.arch,
+              cause,
+            }),
+        ),
+      );
+      const stat = yield* fs.stat(sourcePath).pipe(Effect.option);
+      if (Option.isNone(stat) || stat.value.type !== "File" || Number(stat.value.size) === 0) {
+        return yield* new ClaudeBundledBinaryMissingError({
+          packageName,
+          binaryFileName,
+          candidatePath: sourcePath,
+          platform: input.platform,
+          arch: input.arch,
+        });
+      }
+      const destinationDir = path.join(
+        input.bundledToolsDir,
+        bundledToolsTargetKey(nodePlatform, architecture),
+        "claude",
+        "bin",
+      );
+      const destinationPath = path.join(destinationDir, binaryFileName);
+      yield* fs.makeDirectory(destinationDir, { recursive: true });
+      yield* fs.copyFile(sourcePath, destinationPath);
+      if (input.platform !== "win") {
+        yield* fs.chmod(destinationPath, 0o755);
+      }
+    }
+  },
+);
+
+const verifyCachedCodexArchive = Effect.fn("verifyCachedCodexArchive")(function* (
+  archivePath: string,
+  asset: CodexReleaseAsset,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const stat = yield* fs.stat(archivePath).pipe(Effect.option);
+  if (Option.isNone(stat) || stat.value.type !== "File") return false;
+  if (asset.archiveBytes !== null && Number(stat.value.size) !== asset.archiveBytes) return false;
+  const hash = NodeCrypto.createHash("sha256");
+  const matched = yield* fs.stream(archivePath).pipe(
+    Stream.runForEach((chunk) => Effect.sync(() => hash.update(chunk))),
+    Effect.map(() => hash.digest("hex") === asset.sha256),
+    Effect.orElseSucceed(() => false),
+  );
+  return matched;
+});
+
+const verifyBundledCodexDirectory = Effect.fn("verifyBundledCodexDirectory")(function* (input: {
+  readonly directory: string;
+  readonly asset: CodexReleaseAsset;
+  readonly platform: typeof BuildPlatform.Type;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const suffix = input.platform === "win" ? ".exe" : "";
+  const manifestText = yield* fs
+    .readFileString(path.join(input.directory, "codex-package.json"))
+    .pipe(
+      Effect.mapError(
+        (cause) =>
+          new CodexBundledPackageError({
+            operation: "verify",
+            detail: `Bundled Codex package manifest is unreadable at ${input.directory}.`,
+            cause,
+          }),
+      ),
+    );
+  const manifest = yield* decodeBundledCodexPackageManifest(manifestText).pipe(
+    Effect.mapError(
+      (cause) =>
+        new CodexBundledPackageError({
+          operation: "verify",
+          detail: "Bundled Codex package manifest is invalid.",
+          cause,
+        }),
+    ),
+  );
+  if (
+    manifest.version !== input.asset.version ||
+    manifest.target !== input.asset.target ||
+    manifest.entrypoint !== `bin/codex${suffix}`
+  ) {
+    return yield* new CodexBundledPackageError({
+      operation: "verify",
+      detail: `Bundled Codex package (${manifest.version}/${manifest.target}) does not match ${input.asset.version}/${input.asset.target}.`,
+    });
+  }
+  for (const relative of [
+    `bin/codex${suffix}`,
+    `bin/codex-code-mode-host${suffix}`,
+    `codex-path/rg${suffix}`,
+  ]) {
+    const entryPath = path.join(input.directory, ...relative.split("/"));
+    const stat = yield* fs.stat(entryPath).pipe(Effect.option);
+    if (Option.isNone(stat) || stat.value.type !== "File" || Number(stat.value.size) === 0) {
+      return yield* new CodexBundledPackageError({
+        operation: "verify",
+        detail: `Bundled Codex package is missing ${relative}.`,
+      });
+    }
+    if (input.platform !== "win") {
+      yield* fs.chmod(entryPath, 0o755).pipe(
+        Effect.mapError(
+          (cause) =>
+            new CodexBundledPackageError({
+              operation: "verify",
+              detail: `Could not mark bundled Codex binary executable: ${entryPath}.`,
+              cause,
+            }),
+        ),
+      );
+    }
+  }
+});
+
+export const stageCodexBundledPackages = Effect.fn("stageCodexBundledPackages")(function* (input: {
+  readonly cacheDir: string;
+  readonly bundledToolsDir: string;
+  readonly platform: typeof BuildPlatform.Type;
+  readonly arch: typeof BuildArch.Type;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const http = yield* HttpClient.HttpClient;
+  const hostPlatform = yield* HostProcess.Platform;
+  const hostEnvironment = yield* HostProcess.Environment;
+  const nodePlatform = buildPlatformToNodePlatform(input.platform);
+  const architectures = input.arch === "universal" ? (["arm64", "x64"] as const) : [input.arch];
+  const tarCommand = cliArchiveTarCommand(hostPlatform, hostEnvironment);
+
+  yield* fs.makeDirectory(input.cacheDir, { recursive: true }).pipe(
+    Effect.mapError(
+      (cause) =>
+        new CodexBundledPackageError({
+          operation: "download",
+          detail: `Could not create bundled Codex cache directory at ${input.cacheDir}.`,
+          cause,
+        }),
+    ),
+  );
+
+  for (const architecture of architectures) {
+    const targetKey = bundledToolsTargetKey(nodePlatform, architecture);
+    const asset = resolveCodexReleaseAsset(nodePlatform, architecture);
+    if (!asset) {
+      return yield* new CodexBundledPackageError({
+        operation: "resolve",
+        detail: `No pinned Codex release asset is configured for ${targetKey}.`,
+      });
+    }
+    const cachedArchivePath = path.join(
+      input.cacheDir,
+      `codex-package-${asset.version}-${asset.target}.tar.gz`,
+    );
+    if (!(yield* verifyCachedCodexArchive(cachedArchivePath, asset))) {
+      yield* Effect.log(
+        `[desktop-artifact] Downloading bundled Codex ${asset.version} (${asset.target})...`,
+      );
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const stagingDir = yield* fs.makeTempDirectoryScoped({
+            directory: input.cacheDir,
+            prefix: ".download-",
+          });
+          const downloadPath = path.join(stagingDir, "codex-package.tar.gz");
+          const hash = NodeCrypto.createHash("sha256");
+          let downloadedBytes = 0;
+          const response = yield* http
+            .execute(HttpClientRequest.get(asset.url))
+            .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk));
+          yield* response.stream.pipe(
+            Stream.tap((chunk) =>
+              Effect.gen(function* () {
+                downloadedBytes += chunk.byteLength;
+                if (asset.archiveBytes !== null && downloadedBytes > asset.archiveBytes) {
+                  return yield* new CodexBundledPackageError({
+                    operation: "download",
+                    detail: `Bundled Codex download for ${asset.target} exceeded expected size (${String(asset.archiveBytes)} bytes).`,
+                  });
+                }
+                hash.update(chunk);
+              }),
+            ),
+            Stream.run(fs.sink(downloadPath, { flag: "wx", mode: 0o600 })),
+          );
+          if (
+            (asset.archiveBytes !== null && downloadedBytes !== asset.archiveBytes) ||
+            hash.digest("hex") !== asset.sha256
+          ) {
+            return yield* new CodexBundledPackageError({
+              operation: "download",
+              detail: `Bundled Codex download for ${asset.target} failed size or SHA-256 verification.`,
+            });
+          }
+          yield* fs.remove(cachedArchivePath, { force: true }).pipe(Effect.ignore);
+          yield* fs.rename(downloadPath, cachedArchivePath);
+        }),
+      ).pipe(
+        Effect.mapError((cause) =>
+          isCodexBundledPackageError(cause)
+            ? cause
+            : new CodexBundledPackageError({
+                operation: "download",
+                detail: `Could not download bundled Codex release from ${asset.url}.`,
+                cause,
+              }),
+        ),
+      );
+    }
+
+    const entriesListing = yield* spawnAndCollectOutput(
+      ChildProcess.make(tarCommand, ["-tzf", cachedArchivePath], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      }),
+    ).pipe(
+      Effect.mapError(
+        (cause) =>
+          new CodexBundledPackageError({
+            operation: "extract",
+            detail: `Could not inspect bundled Codex archive ${cachedArchivePath}.`,
+            cause,
+          }),
+      ),
+    );
+    const typesListing = yield* spawnAndCollectOutput(
+      ChildProcess.make(tarCommand, ["-tvzf", cachedArchivePath], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      }),
+    ).pipe(
+      Effect.mapError(
+        (cause) =>
+          new CodexBundledPackageError({
+            operation: "extract",
+            detail: `Could not inspect bundled Codex archive entry types for ${cachedArchivePath}.`,
+            cause,
+          }),
+      ),
+    );
+    if (entriesListing.exitCode !== 0 || typesListing.exitCode !== 0) {
+      return yield* new CodexBundledPackageError({
+        operation: "extract",
+        detail: `tar failed while listing bundled Codex archive ${cachedArchivePath}.`,
+      });
+    }
+    const entries = entriesListing.stdout.trim().split(/\r?\n/u);
+    const types = typesListing.stdout.trim().split(/\r?\n/u);
+    if (
+      entries.length > 10_000 ||
+      entries.length !== types.length ||
+      types.some((line) => !["-", "d"].includes(line[0] ?? "")) ||
+      entries.some((entry) => {
+        const parts = entry.replace(/\/$/u, "").split("/");
+        return (
+          !entry ||
+          entry.includes("\\") ||
+          entry.startsWith("/") ||
+          parts.some((part) => part === ".." || part === "." || part === "" || part.includes(":"))
+        );
+      })
+    ) {
+      return yield* new CodexBundledPackageError({
+        operation: "extract",
+        detail: `Bundled Codex archive ${cachedArchivePath} contains unsafe entries.`,
+      });
+    }
+
+    const destinationDir = path.join(input.bundledToolsDir, targetKey, "codex");
+    yield* fs.remove(destinationDir, { recursive: true, force: true }).pipe(Effect.ignore);
+    yield* fs.makeDirectory(destinationDir, { recursive: true }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new CodexBundledPackageError({
+            operation: "extract",
+            detail: `Could not create bundled Codex directory at ${destinationDir}.`,
+            cause,
+          }),
+      ),
+    );
+    const extracted = yield* spawnAndCollectOutput(
+      ChildProcess.make(tarCommand, ["-xzf", cachedArchivePath, "-C", destinationDir], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      }),
+    ).pipe(
+      Effect.mapError(
+        (cause) =>
+          new CodexBundledPackageError({
+            operation: "extract",
+            detail: `Could not extract bundled Codex archive ${cachedArchivePath}.`,
+            cause,
+          }),
+      ),
+    );
+    if (extracted.exitCode !== 0) {
+      return yield* new CodexBundledPackageError({
+        operation: "extract",
+        detail: `tar exited with ${String(extracted.exitCode)} extracting ${cachedArchivePath}: ${extracted.stderr.trim()}`,
+      });
+    }
+    yield* verifyBundledCodexDirectory({
+      directory: destinationDir,
+      asset,
+      platform: input.platform,
+    });
+  }
+});
 
 /** Cursor's helper lookup falls through the archive to this real resources tree. */
 export const stageCursorSdkPlatformPackages = Effect.fn("stageCursorSdkPlatformPackages")(
@@ -3713,6 +4149,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
   readonly stageDistDir: string;
   readonly appExecutableName: string;
   readonly targetArch: typeof BuildArch.Type;
+  readonly expectBundledTools?: boolean;
   readonly expectWslRuntime?: boolean;
   readonly fileLimit?: number;
   readonly verbose?: boolean;
@@ -3808,6 +4245,22 @@ export const validateWindowsPackagedPayload = Effect.fn(
       packagedAppDir,
       missingFiles: ["resource-monitor/t3-resource-monitor.exe"],
     });
+  }
+
+  if (input.expectBundledTools === true && input.targetArch !== "universal") {
+    const missingBundledTools: string[] = [];
+    for (const relativePath of bundledToolRequiredRelativePaths("win", input.targetArch)) {
+      if (!(yield* isFile(path.join(resourcesDir, ...relativePath.split("/"))))) {
+        missingBundledTools.push(relativePath);
+      }
+    }
+    if (missingBundledTools.length > 0) {
+      return yield* new WindowsPackagedPayloadValidationError({
+        reason: "bundled-tools-missing",
+        packagedAppDir,
+        missingFiles: missingBundledTools,
+      });
+    }
   }
 
   const wslArchivePath = path.join(resourcesDir, WSL_RUNTIME_ARCHIVE_NAME);
@@ -4022,7 +4475,11 @@ const readElfMachine = Effect.fn("desktopArtifact.readElfMachine")(function* (fi
 
 export const validateLinuxPackagedPayload = Effect.fn(
   "desktopArtifact.validateLinuxPackagedPayload",
-)(function* (input: { readonly stageDistDir: string; readonly verbose?: boolean }) {
+)(function* (input: {
+  readonly stageDistDir: string;
+  readonly expectBundledTools?: boolean;
+  readonly verbose?: boolean;
+}) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const hostArch = yield* HostProcess.Architecture;
@@ -4086,6 +4543,11 @@ export const validateLinuxPackagedPayload = Effect.fn(
     }
     for (const helper of LINUX_REQUIRED_RESOURCE_EXECUTABLES) {
       yield* checkFile(helper, true);
+    }
+    if (input.expectBundledTools === true && (targetArch === "x64" || targetArch === "arm64")) {
+      for (const toolPath of bundledToolRequiredRelativePaths("linux", targetArch)) {
+        yield* checkFile(toolPath, true);
+      }
     }
     if (missingFiles.length > 0 || wrongArchitectureFiles.length > 0) {
       return yield* invalid({ missingFiles, wrongArchitectureFiles });
@@ -4392,16 +4854,24 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     );
   }
 
+  const claudeNativeDependencies = resolveClaudeNativeDependencies(
+    options.platform,
+    options.arch,
+    serverPackageJson.dependencies["@anthropic-ai/claude-agent-sdk"],
+  );
   const stageDependencies =
     options.platform === "win"
-      ? { ...resolvedDesktopRuntimeDependencies }
-      : resolveMergedStageDependencies({
-          platform: options.platform,
-          serverDependencies: resolvedServerDependencies,
-          desktopDependencies: resolvedDesktopRuntimeDependencies,
-          arch: options.arch,
-          fffNodeVersion: serverPackageJson.dependencies["@ff-labs/fff-node"],
-        });
+      ? { ...resolvedDesktopRuntimeDependencies, ...claudeNativeDependencies }
+      : {
+          ...resolveMergedStageDependencies({
+            platform: options.platform,
+            serverDependencies: resolvedServerDependencies,
+            desktopDependencies: resolvedDesktopRuntimeDependencies,
+            arch: options.arch,
+            fffNodeVersion: serverPackageJson.dependencies["@ff-labs/fff-node"],
+          }),
+          ...claudeNativeDependencies,
+        };
   const stagePatchedDependencies = createStagePatchedDependencies(
     workspacePatchedDependencies,
     stageDependencies,
@@ -4506,6 +4976,19 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     ),
     path.join(stageProdResourcesDir, "cursor-sdk"),
   );
+  const bundledToolsDir = path.join(stageProdResourcesDir, BUNDLED_TOOLS_RESOURCE_DIR);
+  yield* stageClaudeBundledBinaries({
+    stageAppDir,
+    bundledToolsDir,
+    platform: options.platform,
+    arch: options.arch,
+  });
+  yield* stageCodexBundledPackages({
+    cacheDir: path.join(repoRoot, "build", "bundled-tools-cache", "codex"),
+    bundledToolsDir,
+    platform: options.platform,
+    arch: options.arch,
+  });
   if (
     options.wslRuntime !== undefined &&
     bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime })
@@ -4618,6 +5101,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       stageDistDir,
       appExecutableName: `${resolveDesktopProductName(appVersion)}.exe`,
       targetArch: options.arch,
+      expectBundledTools: true,
       expectWslRuntime: bundlesWslRuntime({
         platform: options.platform,
         runtimeArchivePath: options.wslRuntime,
@@ -4626,7 +5110,11 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     });
   }
   if (options.platform === "linux") {
-    yield* validateLinuxPackagedPayload({ stageDistDir, verbose: options.verbose });
+    yield* validateLinuxPackagedPayload({
+      stageDistDir,
+      expectBundledTools: true,
+      verbose: options.verbose,
+    });
   }
   // x64 builds on arm64 runners; the arm64 check covers the shared JS bundle.
   if (options.platform === "mac" && options.arch === "arm64" && hostPlatform === "darwin") {
@@ -4760,7 +5248,11 @@ const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
   Command.withHandler((input) => Effect.flatMap(resolveBuildOptions(input), buildDesktopArtifact)),
 );
 
-const cliRuntimeLayer = Layer.mergeAll(Logger.layer([Logger.consolePretty()]), NodeServices.layer);
+const cliRuntimeLayer = Layer.mergeAll(
+  Logger.layer([Logger.consolePretty()]),
+  NodeServices.layer,
+  FetchHttpClient.layer,
+);
 
 if (import.meta.main) {
   Command.run(buildDesktopArtifactCli, { version: "0.0.0" }).pipe(
