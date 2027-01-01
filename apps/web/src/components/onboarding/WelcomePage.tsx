@@ -118,6 +118,7 @@ import {
   SetupAgentRow,
   useWelcomeSetup,
 } from "./WelcomeAgentSetup";
+import { useDirouterStatus, WelcomeDirouterAccount } from "./WelcomeDirouterAccount";
 import { ACPRegistryIcon } from "../Icons";
 import { Button, InlineButton } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
@@ -403,10 +404,13 @@ export function WelcomePage({
 /** A bright first sentence and a muted second one, as on the phone's Welcome. */
 function WelcomeHeadline({
   readyCount,
+  dirouterSignedOut,
   label,
   action,
 }: {
   readonly readyCount: number;
+  // Signing in to dirouter sets the agents up, so it comes before any agent's own setup.
+  readonly dirouterSignedOut: boolean;
   // Another computer's name; the primary computer needs none.
   readonly label: string | null;
   // Sits at the end of the headline, such as Set up all.
@@ -425,12 +429,14 @@ function WelcomeHeadline({
             },
           )}`,
         ]
-      : [
-          label === null
-            ? gt`Set up your agents.`
-            : gt`Set up your agents on ${{ computer: label }}.`,
-          gt`Install, sign in, paste a code.`,
-        ];
+      : dirouterSignedOut
+        ? [gt`Sign in to dirouter.`, gt`Claude and Codex are set up for you.`]
+        : [
+            label === null
+              ? gt`Set up your agents.`
+              : gt`Set up your agents on ${{ computer: label }}.`,
+            gt`Install, sign in, paste a code.`,
+          ];
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h1 className="text-2xl font-semibold tracking-tight text-foreground">
@@ -585,6 +591,10 @@ function AgentsSection({
     useWelcomeAgents(environmentId);
   const guided = [...firstClass, ...found.filter(welcomeGuidesSignIn)];
   const unguided = found.filter((provider) => !welcomeGuidesSignIn(provider));
+  const dirouterStatus = useDirouterStatus(environmentId);
+  const dirouterSignedOut = dirouterStatus === "signedOut";
+  // dirouter serves Claude and Codex, so an agent's own account is never the step to push.
+  const ownAccountsOptional = dirouterSignedOut || dirouterStatus === "signedIn";
   const gt = useGT();
   const managedPolicy = useManagedPolicy(environmentId);
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
@@ -806,9 +816,10 @@ function AgentsSection({
     <>
       <WelcomeHeadline
         readyCount={readyCount}
+        dirouterSignedOut={dirouterSignedOut}
         label={isPrimary ? null : label}
         action={
-          toSetUp.length > 1 ? (
+          toSetUp.length > 1 && !ownAccountsOptional ? (
             <Button
               size="sm"
               variant="outline"
@@ -823,7 +834,15 @@ function AgentsSection({
         }
       />
       <div className="mt-10 border-t border-border/60">
+        <WelcomeSection title={gt`Account`}>
+          <WelcomeDirouterAccount environmentId={environmentId} />
+        </WelcomeSection>
         <WelcomeSection title={gt`Agents`}>
+          {ownAccountsOptional ? (
+            <p className="text-xs leading-10 text-muted-foreground">
+              <T>Optional. Set these up only to use your own accounts instead of dirouter.</T>
+            </p>
+          ) : null}
           {guided.map((provider) => (
             <SetupAgentRow
               key={provider.instanceId}
@@ -838,7 +857,7 @@ function AgentsSection({
                 setup.queue.includes(provider.instanceId) &&
                 needsWork(provider.instanceId)
               }
-              primary={toSetUp[0] === provider && openId === null}
+              primary={toSetUp[0] === provider && openId === null && !ownAccountsOptional}
               canSetUp={canSetUp}
               terminalAvailable={
                 canOperateTerminal && terminalCommandFor(provider, serverConfig) !== null
